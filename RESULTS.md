@@ -73,21 +73,25 @@ mu = 20,000 and mu = 2^20 agree to within 3%:
 - **What the DPF read scan touches.** Each server XORs only the rows whose control bit is set, about half of them. The quoted GB/s is over the whole database.
 - **Not yet measured:** the class-group KEM, the 2PC walk, and the two-pass shuffle.
 
-## Landing ring (small runs, cloud VM; full grid: `ONLY=ring ./run_server.sh`)
+## Landing ring (mu = 2^20)
 
-The visible stash is rewritten every B = 32 operations. Each operation writes
-r = 2 ring slots, and removals are deferred to the rewrite. σ below is the
-largest live stash seen at a rewrite, i.e. the stash capacity the run needed.
-mu = 2^18, 4·mu operations, kill marks, productive padding (at most one
-productive walk per operation with the ring):
+The visible stash is rewritten every B operations and at every rebuild. Each
+operation writes r = 2 ring slots, and removals are deferred to the rewrite.
+σ is the largest live stash at any rewrite, i.e. the stash capacity the run
+needed. Runs use 4·mu operations, kill marks and productive padding (at most
+one productive walk per operation with the ring). The ring rows are from the
+cloud VM after a fix that counts the stash a rebuild leaves; the no-ring
+column is from `results/ben-20261210-1214`.
 
-| s | Epoch | σ needed | Refreshed per op per server, with ring (α + r + σ/B) | Without ring (α + σ) | Reader download, with ring (σ + rB) | Without ring |
+| s | Epoch | σ, ring | Refreshed per op per server, ring (B = 32) | Without ring (α + σ) | Reader download, ring (σ + rB) | Without ring |
 | --- | --- | --- | --- | --- | --- | --- |
-| 6 | mu | 199 | 18.2 | 209 | 263 | 199 |
-| 6 | mu/2 | 53 | 13.7 | 63 | 117 | 53 |
-| 8 | mu | 13 | 12.4 | 23 | 77 | 13 |
-| 8 | mu/2 | 3 | 12.1 | 13 | 67 | 3 |
+| 6 | mu | 762 | 35.8 | 761 | 826 | 751 |
+| 6 | mu/2 | 176 | 17.5 | 198 | 240 | 188 |
+| 8 | mu | 58 | 13.8 | 61 | 122 | 51 |
+| 8 | mu/2 | 66 | 14.1 | 62 | 130 | 52 |
 
-- **Ring capacity.** No operation ever produced more than one leftover, so r = 2 never overflowed.
-- **Safety.** No deleted item was placed back into the table (resurrections = 0), and deferred deletions were dropped at the rewrites.
-- **When it helps.** The ring pays off when σ is large compared with α: about 11× fewer refreshes at s = 6. When the stash is already small (s = 8), it saves little and makes readers download more.
+- **Cost for other B.** Refreshes per operation are α + r + σ/B: at s = 8, 15.6 for B = 16 and 12.9 for B = 64.
+- **Ring capacity.** No operation produced more than one leftover, so r = 2 never overflowed.
+- **Safety.** No deleted item was placed back (resurrections = 0).
+- **When it helps.** The ring cuts refreshes 21× (s = 6, epoch mu), 11× (s = 6, epoch mu/2) and 4.4× (s = 8). It adds rB slots per read.
+- **Earlier ring runs.** The "live stash at a rewrite" in `results/ben-20261210-1324` misses the stash a rebuild leaves, so it understates σ and shrinks as B grows. Ignore that column there; the other columns are valid.

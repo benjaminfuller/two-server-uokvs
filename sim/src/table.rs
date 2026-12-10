@@ -527,6 +527,11 @@ impl Sim {
             }
         }
         self.addr = saved;
+        // A rebuild also rewrites the visible stash: it must hold what the
+        // rebuild leaves there.
+        if self.cfg.ring > 0 {
+            self.st.boundary_live_max = self.st.boundary_live_max.max(self.stash.len());
+        }
     }
 
     // ----- drivers -----
