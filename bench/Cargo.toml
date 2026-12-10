@@ -1,0 +1,9 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes = "0.8"
+curve25519-dalek = { version = "4", features = ["rand_core"] }
+rand = { version = "0.8", features = ["small_rng"] }
