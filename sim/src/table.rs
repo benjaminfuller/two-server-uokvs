@@ -39,14 +39,19 @@ pub struct Cfg {
     pub seed: u64,
     /// Weights of insert, update (version in key), delete, dummy.
     pub mix: [f64; 4],
+    /// Landing ring: if > 0, the visible stash is rewritten only every `ring`
+    /// operations; in between, each operation writes `ring_r` ring slots with
+    /// its leftovers or dummies, and removals from the stash are deferred.
+    pub ring: usize,
+    pub ring_r: usize,
 }
 
 impl Cfg {
     pub fn describe(&self) -> String {
         format!(
-            "mu={} s={} alpha={} load={} ops={} epoch={} productive={} killmarks={} sweep={} seed={} mix={:?}",
+            "mu={} s={} alpha={} load={} ops={} epoch={} productive={} killmarks={} sweep={} seed={} mix={:?} ring={} ring_r={}",
             self.mu, self.s, self.alpha, self.load, self.ops, self.epoch,
-            self.productive as u8, self.killmarks as u8, self.sweep, self.seed, self.mix
+            self.productive as u8, self.killmarks as u8, self.sweep, self.seed, self.mix, self.ring, self.ring_r
         )
     }
 }
@@ -98,6 +103,16 @@ struct Stats {
     /// Number of marks in the occupant's own field, at each visit of an
     /// occupied bucket.
     occ_hist: Vec<u64>,
+    /// Stash entries (leftover tokens) per operation.
+    leftover_hist: Vec<u64>,
+    /// Landing ring: operations whose leftovers exceed ring_r, and the number
+    /// of live stash items at each rewrite of the visible stash.
+    ring_overflow: u64,
+    boundaries: u64,
+    boundary_live_sum: u64,
+    boundary_live_max: usize,
+    deferred_dead_dropped: u64,
+    resurrections: u64,
 }
 
 pub struct Sim {
@@ -119,6 +134,8 @@ pub struct Sim {
     addr: Option<Addr>,
     kind: OpKind,
     op_reveals: Vec<u32>,
+    op_entries: i64,
+    prod_walks: usize,
     st: Stats,
 }
 
@@ -144,7 +161,9 @@ impl Sim {
             addr: None,
             kind: OpKind::Dummy,
             op_reveals: Vec::new(),
-            st: Stats { field_hist: vec![0; HIST], occ_hist: vec![0; HIST], ..Default::default() },
+            op_entries: 0,
+            prod_walks: 0,
+            st: Stats { field_hist: vec![0; HIST], occ_hist: vec![0; HIST], leftover_hist: vec![0; 16], ..Default::default() },
             cfg,
         }
     }
@@ -274,6 +293,10 @@ impl Sim {
             *budget -= 1;
             self.visit(p);
             let y = self.occ[p as usize];
+            if self.cfg.killmarks && self.killed[tok as usize] {
+                // Safety: a dead item must never be placed back into the table.
+                self.st.resurrections += 1;
+            }
             self.occ[p as usize] = tok;
             self.loc[tok as usize] = p;
             self.cur[tok as usize] = j as u8;
@@ -291,19 +314,26 @@ impl Sim {
         self.loc[x as usize] = STASH;
         self.stash.push(x);
         self.st.stash_entries += 1;
+        self.op_entries += 1;
     }
 
     fn pad(&mut self, budget: &mut usize) {
         while *budget > 0 {
-            if self.cfg.productive {
-                // A stash item with a fresh state, if any.
+            let prod_cap = if self.cfg.ring > 0 { self.cfg.ring_r.saturating_sub(1) } else { usize::MAX };
+            if self.cfg.productive && self.prod_walks < prod_cap {
+                // A live stash item with a fresh state, if any. Under kill
+                // marks the placer knows which stash items are dead.
                 let movable: Vec<usize> = (0..self.stash.len())
-                    .filter(|&i| (!self.used[self.stash[i] as usize] & self.smask) != 0)
+                    .filter(|&i| {
+                        let z = self.stash[i] as usize;
+                        (!self.used[z] & self.smask) != 0 && !(self.cfg.killmarks && self.killed[z])
+                    })
                     .collect();
                 if !movable.is_empty() {
                     let i = movable[self.rng.gen_range(0..movable.len())];
                     let z = self.stash.swap_remove(i);
                     self.loc[z as usize] = TRANSIT;
+                    self.prod_walks += 1;
                     match self.walk(z, budget, true) {
                         Some(t) => {
                             if t != z {
@@ -312,6 +342,7 @@ impl Sim {
                             self.to_stash(t);
                             if t == z {
                                 self.st.stash_entries -= 1; // it never left
+                                self.op_entries -= 1;
                             }
                         }
                         None => self.st.stash_drained += 1,
@@ -332,7 +363,7 @@ impl Sim {
         self.st.kills += 1;
         let l = self.loc[y as usize];
         if l == STASH {
-            if self.cfg.killmarks {
+            if self.cfg.killmarks && self.cfg.ring == 0 {
                 // The 2PC compares the tag against every stash entry now.
                 let i = self.stash.iter().position(|&z| z == y).unwrap();
                 self.stash.swap_remove(i);
@@ -357,6 +388,8 @@ impl Sim {
     fn op(&mut self, kind: OpKind) {
         self.kind = kind;
         self.op_reveals.clear();
+        self.op_entries = 0;
+        self.prod_walks = 0;
         let mut budget = self.cfg.alpha;
         let mut link: Option<(Vec<u32>, bool)> = None;
         match kind {
@@ -410,7 +443,15 @@ impl Sim {
             }
         }
         // per-op stats
+        let e = self.op_entries.max(0) as usize;
+        self.st.leftover_hist[e.min(15)] += 1;
+        if self.cfg.ring > 0 && e > self.cfg.ring_r {
+            self.st.ring_overflow += 1;
+        }
         self.st.ops += 1;
+        if self.cfg.ring > 0 && self.st.ops % self.cfg.ring as u64 == 0 {
+            self.ring_boundary();
+        }
         self.st.stash_sum += self.stash.len() as u64;
         self.st.stash_max = self.st.stash_max.max(self.stash.len());
         self.st.dead_sum += self.dead_in_table as u64;
@@ -441,6 +482,25 @@ impl Sim {
             OpKind::Delete if n <= target * 0.98 => OpKind::Insert,
             _ => k,
         }
+    }
+
+    /// Rewrite the visible stash: merge the ring, drop deferred dead items, and
+    /// record how many live items the stash must hold.
+    fn ring_boundary(&mut self) {
+        let mut kept = Vec::with_capacity(self.stash.len());
+        for z in std::mem::take(&mut self.stash) {
+            if self.killed[z as usize] && self.cfg.killmarks {
+                self.loc[z as usize] = GONE;
+                self.st.deferred_dead_dropped += 1;
+            } else {
+                kept.push(z);
+            }
+        }
+        self.stash = kept;
+        let live = self.stash.len();
+        self.st.boundaries += 1;
+        self.st.boundary_live_sum += live as u64;
+        self.st.boundary_live_max = self.st.boundary_live_max.max(live);
     }
 
     /// Re-place every live item under fresh candidates (a new epoch). Dead
@@ -486,7 +546,7 @@ impl Sim {
     }
 
     pub fn reset_stats(&mut self) {
-        self.st = Stats { field_hist: vec![0; HIST], occ_hist: vec![0; HIST], ..Default::default() };
+        self.st = Stats { field_hist: vec![0; HIST], occ_hist: vec![0; HIST], leftover_hist: vec![0; 16], ..Default::default() };
     }
 
     pub fn collect_addresses(&mut self, bins: usize) {
@@ -553,6 +613,39 @@ impl Sim {
             100.0 * st.dead_sum as f64 / n / self.cfg.mu as f64,
             st.occupied_sum as f64 / n / self.cfg.mu as f64
         );
+        let lh = &st.leftover_hist;
+        let tot: u64 = lh.iter().sum();
+        let maxl = lh.iter().rposition(|&c| c > 0).unwrap_or(0);
+        let _ = writeln!(
+            o,
+            "leftovers per op: P(0)={:.6} P(1)={:.3e} P(2)={:.3e} P(>2)={:.3e} max={}",
+            lh[0] as f64 / tot.max(1) as f64,
+            lh[1] as f64 / tot.max(1) as f64,
+            lh[2] as f64 / tot.max(1) as f64,
+            lh[3..].iter().sum::<u64>() as f64 / tot.max(1) as f64,
+            maxl
+        );
+        if self.cfg.ring > 0 {
+            let b = self.cfg.ring;
+            let r = self.cfg.ring_r;
+            let sigma = st.boundary_live_max;
+            let _ = writeln!(
+                o,
+                "ring B={} r={}: ops with more than r leftovers={} rewrites={} live stash at a rewrite mean={:.2} max={} dead dropped at rewrites={} resurrections={}",
+                b, r, st.ring_overflow, st.boundaries,
+                st.boundary_live_sum as f64 / st.boundaries.max(1) as f64, sigma,
+                st.deferred_dead_dropped, st.resurrections
+            );
+            let _ = writeln!(
+                o,
+                "with sigma={}: records refreshed per op per server = alpha + r + sigma/B = {:.2} (vs alpha + sigma = {}); reader downloads sigma + rB = {} slots (vs {})",
+                sigma,
+                self.cfg.alpha as f64 + r as f64 + sigma as f64 / b as f64,
+                self.cfg.alpha + sigma,
+                sigma + r * b,
+                sigma
+            );
+        }
         o
     }
 

@@ -2,7 +2,7 @@
 # Full-size runs of the simulations and microbenchmarks for the two-server paper.
 # Usage:  ./run_server.sh            (default sizes; needs about 10 GB of RAM)
 #         BIG=1 ./run_server.sh      (benchmarks at 16 GB, needs about 40 GB of RAM)
-#         ONLY=sim ./run_server.sh   (simulations only; ONLY=bench for benchmarks only)
+#         ONLY=sim ./run_server.sh   (simulations only; ONLY=bench benchmarks only; ONLY=ring the landing-ring grid only)
 # Results go to results/<host>-<date>/, one text file per experiment.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -28,7 +28,7 @@ MU=${MU:-$((1 << 20))}
 OPS=$((4 * MU))
 run() { local name=$1; shift; echo "== $name: $*"; "$@" | tee "$OUT/$name.txt"; }
 
-if [[ "${ONLY:-}" != "bench" ]]; then
+if [[ -z "${ONLY:-}" || "${ONLY:-}" == "sim" ]]; then
   # Table 3 of the paper (relay padding), at the paper's size and at 2^20.
   run relay_20000 $SIM relay mu=20000 s=4,8,16
   run relay_1M    $SIM relay mu=$MU s=4,8,16
@@ -62,7 +62,24 @@ if [[ "${ONLY:-}" != "bench" ]]; then
   echo "== stash grid"; for f in "$OUT"/stash_*.txt; do echo "-- $(basename "$f" .txt)"; tail -n +2 "$f"; done | tee "$OUT/stash_summary.txt"
 fi
 
-if [[ "${ONLY:-}" != "sim" ]]; then
+if [[ -z "${ONLY:-}" || "${ONLY:-}" == "sim" || "${ONLY:-}" == "ring" ]]; then
+  # Landing ring: rewrite the visible stash every B operations; compare with no ring.
+  jobs=()
+  for s in 6 8; do
+    for epoch in $MU $((MU / 2)); do
+      for B in 0 16 32 64; do
+        name="ring_s${s}_epoch${epoch}_B${B}"
+        ( $SIM stash mu=$MU ops=$OPS s=$s epoch=$epoch ring=$B ring_r=2 > "$OUT/$name.txt" ) &
+        jobs+=($!)
+        if (( ${#jobs[@]} >= $(nproc 2>/dev/null || echo 4) )); then wait "${jobs[0]}"; jobs=("${jobs[@]:1}"); fi
+      done
+    done
+  done
+  wait
+  echo "== ring grid"; for f in "$OUT"/ring_*.txt; do echo "-- $(basename "$f" .txt)"; tail -n +2 "$f"; done | tee "$OUT/ring_summary.txt"
+fi
+
+if [[ -z "${ONLY:-}" || "${ONLY:-}" == "bench" ]]; then
   run bench_check $BENCH check
   run bench_ddh   $BENCH ddh L=256 reps=200
   if [[ "${BIG:-0}" == "1" ]]; then

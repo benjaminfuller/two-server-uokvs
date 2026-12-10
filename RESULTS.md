@@ -1,75 +1,93 @@
-# Results so far (small runs)
+# Results
 
-Machine: 2-core cloud VM (Intel Xeon at 2.3 GHz, 7 GB RAM). Simulations use
-mu = 65,536 buckets, s = 4, alpha = 10, load 0.5, 4·mu operations, an epoch
-(rebuild) every mu operations, and an even mix of inserts, version-in-key
-updates, deletes and dummies, unless noted otherwise. Full-size runs:
-`run_server.sh`.
+Full-size run: `results/ben-20261210-1214/` on `ben`, an AMD Ryzen Threadripper
+PRO 9995WX (96 cores; benchmarks are single-threaded), at commit bf0ea25.
+Simulations use mu = 2^20 buckets, alpha = 10, load 0.5, and 4·mu operations,
+split evenly among inserts, version-in-key updates, deletes and dummies. They
+rebuild every mu operations unless noted, and use s = 4 except in the stash
+grid. The small runs from the 2-core cloud VM (mu = 65,536) agree with
+everything below.
 
 ## Revealed addresses are uniform
 
-Per operation type, chi-square over 256 bins (seed 1):
+Chi-square over 256 bins, per operation type, seeds 1–3:
 
-| Type | Addresses | chi2/df | p-value |
-| --- | --- | --- | --- |
-| Insert | 653,340 | 0.94 | 0.75 |
-| Update (version in key) | 655,200 | 0.92 | 0.80 |
-| Delete | 656,980 | 0.94 | 0.74 |
-| Dummy | 655,920 | 1.02 | 0.40 |
+| Type | p-values (seeds 1, 2, 3) |
+| --- | --- |
+| Insert | 0.78, 0.39, 0.33 |
+| Update (version in key) | 0.14, 0.72, 0.70 |
+| Delete | 0.83, 0.15, 0.39 |
+| Dummy | 0.14, 0.23, 0.45 |
+| Consecutive pairs (16×16) | 0.51, 0.79, 0.042 |
 
-- **Independence.** Consecutive addresses (16×16 cells): chi2/df = 0.92, p = 0.81.
-- **Fixed count.** Every operation revealed exactly alpha = 10 addresses.
-- **No update linkage.** An update's addresses hit the old version's candidates no more often than chance. Across seeds 1–3, the update hit rate was 5.8e-5, 6.3e-5 and 5.0e-5, against 5.7e-5, 4.0e-5 and 6.4e-5 for a random-position control and s/mu = 6.1e-5 (z = 0.10, 1.82, −1.06).
+- **Uniformity.** One of 15 tests falls below 0.05, which is what chance predicts.
+- **Fixed count.** Every one of the 4.2 million operations per run revealed exactly alpha addresses.
+- **No update linkage.** About 10.5 million addresses per run came from updates. Of these, 36, 40 and 45 hit the old version's candidates, against 40 expected by chance (s/mu = 3.8e-6) and 41, 41 and 50 for a random-position control.
 
-## Kill marks are safe, and small sketches suffice
+## Kill marks are safe, and t = 8 is ample
 
-| | Sweep 0 | Sweep 10 per op |
-| --- | --- | --- |
-| Mean marks per field at a visit | 0.041 | 0.023 |
-| P(field holds more than 2 marks) | 5.6e-5 | 1.3e-5 |
-| P(field holds more than 4 marks) | 1.8e-7 | 4.6e-8 |
-| Most marks seen in one field | 5 | 5 |
-| Safety violations | 0 | 0 |
-
-With 0.5 kills per operation (updates plus deletes), the mean is close to the
-paper's κ/(α+r) estimate: 0.05 predicted vs 0.041 at r = 0, and 0.025 predicted
-vs 0.023 at r = 10. A sketch of t = 8 marks per field is more than enough at
-this scale.
-
-## Kill marks beat tombstones, and productive padding helps once s ≥ 8
-
-| s | Deletion | Productive padding | Stash mean (max) | Moves/op | Buckets held by dead items | Occupied load |
+| Run | Kills | Safety violations | Mean marks per field at a visit | P(field > 2) | P(field > 4) | Most marks seen |
 | --- | --- | --- | --- | --- | --- | --- |
-| 4 | kill marks | on | 257 (663) | 0.66 | 4.4% | 0.54 |
-| 4 | kill marks | off | 286 (701) | 0.68 | 4.3% | 0.55 |
-| 4 | tombstones | on | 1,184 (5,959) | 1.34 | 21.7% | 0.71 |
-| 4 | tombstones | off | 1,356 (6,594) | 1.29 | 21.6% | 0.72 |
-| 8 | kill marks | on | 0.54 (4) | 0.69 | 4.4% | 0.54 |
-| 8 | kill marks | off | 14.1 (29) | 0.69 | 4.4% | 0.54 |
-| 8 | tombstones | on | 74 (1,722) | 2.57 | 21.8% | 0.72 |
-| 8 | tombstones | off | 634 (4,364) | 1.64 | 21.7% | 0.72 |
+| even mix, no sweep | 2.10M | 0 | 0.041 | 5.8e-5 | 5.6e-8 | 5 |
+| even mix, 10 sweep visits/op | 2.10M | 0 | 0.022 | 1.0e-5 | 0 | 4 |
+| 80% of operations kill a key | 2.94M | 0 | 0.057 | 1.4e-4 | 2.3e-7 | 6 |
 
-- **Dead items under kill marks.** With kill marks, a dead item still sits in its bucket until the next visit (about 4.4% of buckets), but a walk treats it as free. Tombstones keep dead items in place and moving until the rebuild.
-- **Productive padding at s = 4.** It barely helps, because most stashed items have no fresh state left.
-- **Productive padding at s = 8.** It cuts the mean stash 26-fold.
-- **Stash at s = 4.** Even with kill marks, the stash at s = 4 under this much churn (an epoch of mu operations) is large. The single-owner paper's stash analysis applies here unchanged; the full-size grid covers s = 6 and 8 and shorter epochs.
+Each run covers about 1.8 × 10^8 field visits (3.5 × 10^8 with sweep).
 
-## Relay padding (paper Table 3), reproduced in Rust
+## Stash: kill marks are essential, and productive padding pays off at s ≥ 6
 
-| s | Natural: stash/op | Natural: moves/op | Displacement: stash/op | Displacement: moves/op |
-| --- | --- | --- | --- | --- |
-| 4 | 0.037 | 0.73 | 0.151 | 1.03 |
-| 8 | 0.0022 | 0.99 | 0.111 | 2.52 |
-| 16 | 0 | 1.00 | 0.043 | 4.60 |
+Stash mean (max). "Tombstones" leave dead items in place until the rebuild:
 
-## Microbenchmarks against the paper's estimates (one core)
+| s | Epoch | Tombstones | Tombstones + productive | Kill marks | Kill marks + productive |
+| --- | --- | --- | --- | --- | --- |
+| 4 | mu | 22,047 (105,720) | 19,825 (99,055) | 4,535 (10,986) | 4,435 (10,897) |
+| 4 | mu/2 | 5,119 (15,045) | 4,484 (12,823) | 2,531 (4,873) | 2,403 (4,687) |
+| 6 | mu | 11,130 (73,494) | 4,171 (45,172) | 379 (1,097) | 186 (751) |
+| 6 | mu/2 | 1,142 (4,652) | 152 (655) | 205 (415) | 63 (188) |
+| 8 | mu | 10,003 (67,114) | 909 (21,319) | 211 (383) | 5.7 (51) |
+| 8 | mu/2 | 995 (4,059) | 2.5 (52) | 146 (248) | 1.1 (52) |
 
-| What | Measured | Paper estimate |
-| --- | --- | --- |
-| Fixed-base refresh, 256 elements (R2 pad; client decryption) | 2.9–3.0 ms per bucket | part of 5–25 ms (with the class-group KEM) |
-| Hash-to-curve + variable-base refresh, 256 elements (S-A) | 12.9–14.1 ms per bucket | about 13 ms |
-| DPF write, 8 KB outputs | 1.7–1.9 GB of share per second: 8.5–9.4 core-seconds per write at 16 GB | about 16 core-seconds |
-| DPF read, 8 KB rows | expansion 0.06 s + scan 0.71 s (22 GB/s) per query at 16 GB | about 1 s |
+- **Dead items.** They hold about 4% of buckets under kill marks, against 12% (epoch mu/2) to 22% (epoch mu) under tombstones. Tombstones also roughly double the moves per operation (1.2–1.6, against 0.7–0.9).
+- **s = 4 is not viable** under this churn. Too many items exhaust their states.
+- **Recommended setting: s = 8 with kill marks and productive padding.** The stash stays at a mean of 1–6 items and never exceeds 52, so 64 stash slots would have sufficed. The maximum of about 52 appears regardless of epoch and is most likely set right after a rebuild.
 
-- **Two-server DPF reads.** They are cheaper than estimated. The XOR scan dominates, and many queries can share one pass.
-- **DPF writes.** They are about 1.7× cheaper than estimated, but still a full pass over the share per write.
+## Relay padding (paper Table 3)
+
+mu = 20,000 and mu = 2^20 agree to within 3%:
+
+| s | Natural: stash/op | Displacement: stash/op | Displacement: moves/op |
+| --- | --- | --- | --- |
+| 4 | 0.036 | 0.150 | 1.03 |
+| 8 | 0.0022 | 0.111 | 2.52 |
+| 16 | 0 | 0.043 | 4.60 |
+
+## Microbenchmarks (one core)
+
+| What | Threadripper | Cloud Xeon 2.3 GHz | Earlier estimate |
+| --- | --- | --- | --- |
+| Fixed-base refresh, 256 elements (R2 pad; client decryption) | 2.52 ms | 2.9–3.0 ms | part of 5–25 ms |
+| Hash-to-curve + variable-base refresh, 256 elements (S-A) | 8.61 ms | 12.9–14.1 ms | 13 ms |
+| DPF write, 8 KB outputs, per 16 GB of share | 4.2 core-s | 8.5–9.4 core-s | 16 core-s |
+| DPF read, 8 KB rows, 16 GB | 0.03 s expansion + 0.32 s scan | 0.06 + 0.71 s | 1 s |
+
+- **What the DPF read scan touches.** Each server XORs only the rows whose control bit is set, about half of them. The quoted GB/s is over the whole database.
+- **Not yet measured:** the class-group KEM, the 2PC walk, and the two-pass shuffle.
+
+## Landing ring (small runs, cloud VM; full grid: `ONLY=ring ./run_server.sh`)
+
+The visible stash is rewritten every B = 32 operations. Each operation writes
+r = 2 ring slots, and removals are deferred to the rewrite. σ below is the
+largest live stash seen at a rewrite, i.e. the stash capacity the run needed.
+mu = 2^18, 4·mu operations, kill marks, productive padding (at most one
+productive walk per operation with the ring):
+
+| s | Epoch | σ needed | Refreshed per op per server, with ring (α + r + σ/B) | Without ring (α + σ) | Reader download, with ring (σ + rB) | Without ring |
+| --- | --- | --- | --- | --- | --- | --- |
+| 6 | mu | 199 | 18.2 | 209 | 263 | 199 |
+| 6 | mu/2 | 53 | 13.7 | 63 | 117 | 53 |
+| 8 | mu | 13 | 12.4 | 23 | 77 | 13 |
+| 8 | mu/2 | 3 | 12.1 | 13 | 67 | 3 |
+
+- **Ring capacity.** No operation ever produced more than one leftover, so r = 2 never overflowed.
+- **Safety.** No deleted item was placed back into the table (resurrections = 0), and deferred deletions were dropped at the rewrites.
+- **When it helps.** The ring pays off when σ is large compared with α: about 11× fewer refreshes at s = 6. When the stash is already small (s = 8), it saves little and makes readers download more.
