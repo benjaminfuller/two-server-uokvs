@@ -72,7 +72,7 @@ fn fill(cfg: &WCfg, load: f64, rng: &mut StdRng, coins: &mut StdRng) -> (RefTabl
         let it = random_item(cfg, rng);
         alive.push(it.clone());
         let c = Coins::draw(cfg, coins);
-        r.op(&OpIn { insert: Some(it), kill: None }, &c);
+        r.op(&OpIn { insert: Some(it), kill: None, no_kill_slot: false }, &c);
         if r.ops % cfg.ring_b == 0 {
             r.merge(&MergeCoins::draw(cfg, coins));
         }
@@ -100,7 +100,9 @@ fn pick_op(a: &HashMap<String, String>, alive: &mut Vec<(Vec<u64>, u64)>, cfg: &
     };
     let it = random_item(cfg, rng);
     alive.push(it.clone());
-    OpIn { insert: Some(it), kill }
+    // operations outside the kill budget carry no kill slot
+    let no_kill_slot = kill.is_none() && rng.r#gen::<f64>() < getf(a, "noslot", 0.3);
+    OpIn { insert: Some(it), kill, no_kill_slot }
 }
 
 fn walk_check(a: &HashMap<String, String>) {

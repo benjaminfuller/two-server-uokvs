@@ -161,6 +161,9 @@ pub struct OpIn {
     pub insert: Option<(Vec<u64>, u64)>,
     /// candidate positions and tag of a key to delete
     pub kill: Option<(Vec<u64>, u64)>,
+    /// this operation carries no kill slot (no kill DPFs, no stash tag check);
+    /// which operations carry one is public (a per-batch budget)
+    pub no_kill_slot: bool,
 }
 
 // ------------------------------------------------------------------ plaintext
@@ -742,7 +745,11 @@ impl SharedTable {
         let st0 = self.m.st.clone();
         let t0 = Instant::now();
         let dpf_before = cost.dpf_s;
-        self.kill(&inp.kill, krng, &mut cost);
+        if inp.no_kill_slot {
+            assert!(inp.kill.is_none(), "a kill needs an operation with a kill slot");
+        } else {
+            self.kill(&inp.kill, krng, &mut cost);
+        }
         let dpf_time = cost.dpf_s - dpf_before;
 
         for (i, e) in self.stash.iter_mut().enumerate() {

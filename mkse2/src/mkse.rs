@@ -46,6 +46,13 @@ const DEFAULTS: &[(&str, &str)] = &[
 struct Acc {
     ops_run: usize,
     ops_charged: usize,
+    /// kill slots: per batch, the first `kill_slots` operations carry s kill DPFs
+    kill_slots: usize,
+    slots_run: usize,
+    slots_total: usize,
+    /// superseded chunks waiting for a kill slot (deferred to later batches)
+    kill_queue: usize,
+    kill_queue_max: usize,
     op: Cost,
     merges: usize,
     merge: Cost,
@@ -85,12 +92,64 @@ fn csv(path: &str, header: &str) -> BufWriter<File> {
     w
 }
 
+/// Dry run of the MKSE replay with `--k measure` (batches serve all due work,
+/// unpadded; the trajectory is the real run's as long as K covers it): the
+/// most real ValMap operations and the most superseded chunks of any batch.
+fn dry_caps(a: &Args) -> (usize, usize, usize) {
+    let mut d = Args(a.0.clone());
+    d.0.insert("k".into(), "measure".into());
+    let mut rng = StdRng::seed_from_u64(d.u("seed", 1) as u64);
+    let wl = workload(&d, &mut rng);
+    let cfg = log_cfg(&d, &wl);
+    let (mm_build, all_kw) = setup_multimap(&wl);
+    let mut m = MkseLog::setup(cfg, &mm_build, &all_kw, &wl.lens, wl.default_len, &mut rng);
+    let opts = ReplayOpts::from_args(&d);
+    let mut st = ReplayState::after_setup(&wl, &mm_build);
+    let (mut seen, mut max_kills, mut batches) = (m.freed_superseded, 0usize, 0usize);
+    replay(&mut m, &wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, _| {
+        if let Event::Action { act, .. } = ev {
+            let k = (m.freed_superseded - seen) as usize;
+            seen = m.freed_superseded;
+            if !act.batches.is_empty() {
+                max_kills = max_kills.max(k);
+                batches += act.batches.len();
+            }
+        }
+    });
+    (m.max_batch_ops, max_kills, batches)
+}
+
 pub fn run(argv: &[String]) {
     let mut a = Args::parse(argv);
     for (k, v) in DEFAULTS {
         a.0.entry(k.to_string()).or_insert(v.to_string());
     }
     let label = a.s("label", "mkse2");
+    // K (ValMap operations per batch) and the kill budget per batch: from a
+    // dry run with 10% headroom, unless given (--k N, --kill-slots N|all)
+    let batched = a.s("policy", "batched") == "batched" && !a.b("stateless");
+    let mut kill_slots = usize::MAX;
+    if batched && (!a.b("k") || !a.b("kill-slots")) {
+        let t = Instant::now();
+        let (max_ops, max_kills, nb) = dry_caps(&a);
+        let k = (1.1 * max_ops as f64).ceil() as usize + 2;
+        let ks = (1.1 * max_kills as f64).ceil() as usize + 1;
+        println!(
+            "[{label}] dry run ({:.1}s, {nb} batches): at most {max_ops} real ValMap operations and {max_kills} superseded chunks in a batch -> K = {}, kill slots per batch = {}",
+            t.elapsed().as_secs_f64(), if a.b("k") { a.s("k", "") } else { k.to_string() },
+            if a.b("kill-slots") { a.s("kill-slots", "") } else { ks.to_string() }
+        );
+        if !a.b("k") {
+            a.0.insert("k".into(), k.to_string());
+        }
+        kill_slots = ks;
+    }
+    if a.b("kill-slots") {
+        kill_slots = match a.s("kill-slots", "all").as_str() {
+            "all" => usize::MAX,
+            x => x.parse().expect("--kill-slots N|all"),
+        };
+    }
     let pre = a.s("out-prefix", "results/mkse2/run");
     let mut rng = StdRng::seed_from_u64(a.u("seed", 1) as u64);
     let wl = workload(&a, &mut rng);
@@ -127,7 +186,7 @@ pub fn run(argv: &[String]) {
         let it = random_item(&wc, &mut prng);
         alive.push(it.clone());
         let c = Coins::draw(&wc, &mut coins);
-        rt.op(&OpIn { insert: Some(it), kill: None }, &c);
+        rt.op(&OpIn { insert: Some(it), kill: None, no_kill_slot: false }, &c);
         if rt.ops % wc.ring_b == 0 {
             rt.merge(&MergeCoins::draw(&wc, &mut coins));
         }
@@ -174,7 +233,15 @@ pub fn run(argv: &[String]) {
         &format!("{pre}_search.csv"),
         "appends,keyword,volume,chunks,val_keys,val_server_ms,val_up,val_down,stash_ring_down,docs,doc_rows,doc_bc_server_ms,doc_bc_rounds,doc_bc_up,doc_bc_down,doc_multi_server_ms,doc_multi_up,doc_multi_down",
     );
-    let mut acc = Acc { ops_run: 0, ops_charged: 0, op: Cost::default(), merges: 0, merge: Cost::default(), ap: ApplyCost::default(), apm: ApplyCost::default() };
+    let mut acc = Acc {
+        ops_run: 0,
+        ops_charged: 0,
+        kill_slots,
+        slots_run: 0,
+        slots_total: 0,
+        kill_queue: 0,
+        kill_queue_max: 0,
+        op: Cost::default(), merges: 0, merge: Cost::default(), ap: ApplyCost::default(), apm: ApplyCost::default() };
     let (mut val_ops, mut real_ops, mut batches, mut doc_rows_written, mut rebuilds) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let (mut vread, mut dread_bc, mut dread_multi) = (ReadCost::default(), ReadCost::default(), ReadCost::default());
     let mut searches = 0usize;
@@ -284,7 +351,12 @@ pub fn run(argv: &[String]) {
     let n = acc.ops_run.max(1) as f64;
     let mm = acc.merges.max(1) as f64;
     let per_op_s = |c: &Cost, ap: &ApplyCost| c.mpc_s + c.dpf_s + ap.refresh_s + ap.other_s;
-    let op_s = per_op_s(&acc.op, &acc.ap) / n + per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64;
+    // kill DPFs are paid per kill slot, the rest per operation
+    let kill_per_slot = acc.op.dpf_s / acc.slots_run.max(1) as f64;
+    let slots_per_op = acc.slots_total as f64 / val_ops.max(1) as f64;
+    let nonkill_per_op = (acc.op.mpc_s + acc.ap.refresh_s + acc.ap.other_s) / n;
+    let merge_per_op = per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64;
+    let op_s = nonkill_per_op + kill_per_slot * slots_per_op + merge_per_op;
     let op_bytes = (acc.op.st.bytes + acc.ap.record_bytes + acc.ap.ctl_bytes) as f64 / n
         + (acc.merge.st.bytes + acc.apm.record_bytes + acc.apm.ctl_bytes) as f64 / mm / wc.ring_b as f64;
     let ops_per_append = val_ops as f64 / appends;
@@ -303,11 +375,15 @@ pub fn run(argv: &[String]) {
         kills as f64 / val_ops.max(1) as f64, kills as f64 / real_ops.max(1) as f64, kills as f64 / appends
     );
     println!(
+        "[{label}] kill slots: {} per batch ({:.3} per ValMap operation; {} run in 2PC); kills waiting for a later batch: at most {} at once",
+        if acc.kill_slots == usize::MAX { "all".to_string() } else { acc.kill_slots.to_string() }, slots_per_op, acc.slots_run, acc.kill_queue_max
+    );
+    println!(
         "[{label}] 2PC ValMap operation (mean of {} run, {} more charged): {:.0} rounds ({:.0} ms at {rtt} ms RTT, before overlapping walks), \
-         {:.1} KB between the servers, both servers' compute {:.1} ms = 2PC {:.1} + kill DPFs {:.1} + record refreshes {:.1} ({:.1} refreshes) + shuffle control {:.1} + ring merge {:.1}; owner upload {:.1} KB",
-        acc.ops_run, acc.ops_charged, rounds, rounds * rtt, op_bytes / 1e3, op_s * 1e3, acc.op.mpc_s / n * 1e3, acc.op.dpf_s / n * 1e3,
-        acc.ap.refresh_s / n * 1e3, acc.ap.refreshes as f64 / n, acc.ap.other_s / n * 1e3,
-        (per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64) * 1e3, acc.op.owner_bytes as f64 / n / 1e3
+         {:.1} KB between the servers, both servers' compute {:.1} ms = 2PC {:.1} + kill DPFs {:.1} ({:.1} per slot) + record refreshes {:.1} ({:.1} refreshes) + shuffle control {:.1} + ring merge {:.1}; owner upload {:.1} KB",
+        acc.ops_run, acc.ops_charged, rounds, rounds * rtt, op_bytes / 1e3, op_s * 1e3, acc.op.mpc_s / n * 1e3, kill_per_slot * slots_per_op * 1e3,
+        kill_per_slot * 1e3, acc.ap.refresh_s / n * 1e3, acc.ap.refreshes as f64 / n, acc.ap.other_s / n * 1e3, merge_per_op * 1e3,
+        acc.op.owner_bytes as f64 / n / 1e3
     );
     println!(
         "[{label}] per append: {:.2} ms of server compute (both servers) for ValMap, {:.2} KB between the servers; 2PC table stash overflows {}, ring overflows {}",
@@ -324,6 +400,9 @@ pub fn run(argv: &[String]) {
         );
     }
     let sp = a.s("summary", "results/mkse2/summary.csv");
+    if let Some(d) = std::path::Path::new(&sp).parent() {
+        std::fs::create_dir_all(d).ok();
+    }
     let exists = std::path::Path::new(&sp).exists();
     let mut sw = std::fs::OpenOptions::new().create(true).append(true).open(&sp).map(BufWriter::new).expect("summary");
     if !exists {
@@ -337,8 +416,8 @@ pub fn run(argv: &[String]) {
         sw,
         "{label},{},{},{},{},{},{},{},{},{},{},{},{:.4},{kills},{},{:.1},{:.0},{:.2},{:.3},{:.2},{:.2},{:.1},{:.2},{:.2},{:.3},{:.2},{searches},{:.1},{:.2},{:.1},{:.1},{:.1},{:.2},{:.1},{:.2},{:.1},{},{}",
         wc.mu, wc.s, wc.alpha, wc.t, wc.sigma, wc.r, wc.ring_b, wc.productive as u8, wc.merge_walks, m.total_appends, val_ops, ops_per_append, acc.ops_run,
-        rounds, op_bytes, op_s * 1e3, acc.op.mpc_s / n * 1e3, acc.op.dpf_s / n * 1e3, acc.ap.refresh_s / n * 1e3, acc.ap.refreshes as f64 / n,
-        per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64 * 1e3, acc.op.owner_bytes as f64 / n / 1e3, op_s * ops_per_append * 1e3,
+        rounds, op_bytes, op_s * 1e3, acc.op.mpc_s / n * 1e3, kill_per_slot * slots_per_op * 1e3, acc.ap.refresh_s / n * 1e3, acc.ap.refreshes as f64 / n,
+        merge_per_op * 1e3, acc.op.owner_bytes as f64 / n / 1e3, op_s * ops_per_append * 1e3,
         op_bytes * ops_per_append / 1e3, vread.keys as f64 / q, vread.server_s / q * 1e3, vread.down_bytes as f64 / q / 1e3,
         ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as f64 / 1e3, doc_rows_read as f64 / q, dread_bc.server_s / q * 1e3,
         dread_bc.down_bytes as f64 / q / 1e3, dread_multi.server_s / mq * 1e3, dread_multi.down_bytes as f64 / mq / 1e3, sh.stash_overflow, sh.ring_overflow
@@ -359,33 +438,43 @@ fn acc_read(t: &mut ReadCost, c: &ReadCost) {
 fn on_action(
     act: &Action, _m: &MkseLog, wc: &WCfg, sh: &mut SharedTable, recs: &mut Records, alive: &mut Vec<(Vec<u64>, u64)>,
     prng: &mut StdRng, coins: &mut StdRng, krng: &mut StdRng, acc: &mut Acc, twopc_ops: usize, wb: &mut BufWriter<File>,
-    val_ops: &mut usize, real_ops: &mut usize, batches: &mut usize, mut kills: usize,
+    val_ops: &mut usize, real_ops: &mut usize, batches: &mut usize, kills: usize,
 ) {
+    // superseded chunks join the queue; each batch's first kill_slots
+    // operations carry a kill slot and take a queued kill if there is one
+    acc.kill_queue += kills;
     for b in &act.batches {
         *batches += 1;
         let k = b.real_ops + b.dummy_ops;
         *val_ops += k;
         *real_ops += b.real_ops;
         for i in 0..k {
-            // the action's superseded chunks, on its first real operations
-            let kill_here = i < b.real_ops && kills > 0;
+            let slot = i < acc.kill_slots;
+            let kill_here = slot && acc.kill_queue > 0;
             if kill_here {
-                kills -= 1;
+                acc.kill_queue -= 1;
+            }
+            if slot {
+                acc.slots_total += 1;
             }
             if acc.ops_run >= twopc_ops {
                 acc.ops_charged += 1;
                 continue;
             }
+            if slot {
+                acc.slots_run += 1;
+            }
             // a real operation commits a fresh chunk and, when it supersedes
             // a partial chunk, deletes that one (MkseLog's reuse mode)
-            let inp = if i < b.real_ops {
-                let kill = if !kill_here || alive.is_empty() { None } else { Some(alive.swap_remove(prng.gen_range(0..alive.len()))) };
+            let kill = if !kill_here || alive.is_empty() { None } else { Some(alive.swap_remove(prng.gen_range(0..alive.len()))) };
+            let insert = if i < b.real_ops {
                 let it = random_item(wc, prng);
                 alive.push(it.clone());
-                OpIn { insert: Some(it), kill }
+                Some(it)
             } else {
-                OpIn::default()
+                None
             };
+            let inp = OpIn { insert, kill, no_kill_slot: !slot };
             let c = Coins::draw(wc, coins);
             let (so, dest, cost) = sh.op(&inp, &c, krng);
             let nr = inp.insert.as_ref().map(|(_, tag)| recs.new_item(*tag));
@@ -412,4 +501,6 @@ fn on_action(
             .unwrap();
         }
     }
+    // kills still waiting for a slot after this action's batches (deferred)
+    acc.kill_queue_max = acc.kill_queue_max.max(acc.kill_queue);
 }
