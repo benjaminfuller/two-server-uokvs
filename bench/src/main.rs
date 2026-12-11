@@ -12,7 +12,7 @@
 //!
 //! Arguments are key=value. All timings are single-threaded.
 
-mod dpf;
+use bench::dpf;
 
 use curve25519_dalek::ristretto::{RistrettoBasepointTable, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;

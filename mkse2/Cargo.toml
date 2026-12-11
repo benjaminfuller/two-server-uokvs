@@ -1,0 +1,12 @@
+[package]
+name = "mkse2"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bench = { path = "../bench" }
+# the MKSE workload, log and ValMap/DocMap placement (branch two-server-lib of
+# updatable-okvs, checked out next to this repository)
+mkse = { path = "../../updatable-okvs" }
+rand = { version = "0.8", features = ["small_rng"] }
+curve25519-dalek = { version = "4", features = ["rand_core"] }

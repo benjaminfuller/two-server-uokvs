@@ -44,14 +44,26 @@ pub struct Cfg {
     /// its leftovers or dummies, and removals from the stash are deferred.
     pub ring: usize,
     pub ring_r: usize,
+    /// With the ring: at each rewrite of the visible stash, run productive
+    /// walks with a budget of `merge_walks * alpha` revealed addresses (stash
+    /// items go back into the table there, where every stash record is
+    /// rewritten anyway). 0 = none.
+    pub merge_walks: usize,
+    /// Fraction of items that are never deleted or updated (like the chunks
+    /// of rarely updated keywords); deletes and updates pick among the rest.
+    pub cold: f64,
+    /// Print a progress line every `trace` operations (0 = never).
+    pub trace: usize,
+    /// Stop the run once the stash holds more than this many items (0 = never).
+    pub stop_stash: usize,
 }
 
 impl Cfg {
     pub fn describe(&self) -> String {
         format!(
-            "mu={} s={} alpha={} load={} ops={} epoch={} productive={} killmarks={} sweep={} seed={} mix={:?} ring={} ring_r={}",
+            "mu={} s={} alpha={} load={} ops={} epoch={} productive={} killmarks={} sweep={} seed={} mix={:?} ring={} ring_r={} merge_walks={} cold={}",
             self.mu, self.s, self.alpha, self.load, self.ops, self.epoch,
-            self.productive as u8, self.killmarks as u8, self.sweep, self.seed, self.mix, self.ring, self.ring_r
+            self.productive as u8, self.killmarks as u8, self.sweep, self.seed, self.mix, self.ring, self.ring_r, self.merge_walks, self.cold
         )
     }
 }
@@ -111,6 +123,7 @@ struct Stats {
     boundaries: u64,
     boundary_live_sum: u64,
     boundary_live_max: usize,
+    merge_moves: u64,
     deferred_dead_dropped: u64,
     resurrections: u64,
 }
@@ -129,6 +142,7 @@ pub struct Sim {
     marks: Vec<Vec<u32>>,
     alive: Vec<u32>,
     alive_pos: Vec<u32>,
+    cold: Vec<bool>,
     dead_in_table: usize,
     since_rebuild: usize,
     addr: Option<Addr>,
@@ -156,6 +170,7 @@ impl Sim {
             marks: if cfg.killmarks { vec![Vec::new(); mu * s] } else { Vec::new() },
             alive: Vec::new(),
             alive_pos: Vec::new(),
+            cold: Vec::new(),
             dead_in_table: 0,
             since_rebuild: 0,
             addr: None,
@@ -170,7 +185,9 @@ impl Sim {
 
     // ----- items -----
 
-    fn new_item(&mut self) -> u32 {
+    /// A new item; it is cold with probability `cold` if `may_be_cold` (a fresh
+    /// key), never if it replaces an updated item (a new version of a hot key).
+    fn new_item_c(&mut self, may_be_cold: bool) -> u32 {
         let id = self.used.len() as u32;
         for _ in 0..self.cfg.s {
             let p = self.rng.gen_range(0..self.cfg.mu as u32);
@@ -180,6 +197,8 @@ impl Sim {
         self.cur.push(0);
         self.loc.push(GONE);
         self.killed.push(false);
+        let c = may_be_cold && self.cfg.cold > 0.0 && self.rng.r#gen::<f64>() < self.cfg.cold;
+        self.cold.push(c);
         self.alive_pos.push(self.alive.len() as u32);
         self.alive.push(id);
         id
@@ -193,6 +212,10 @@ impl Sim {
         self.used[x as usize] = 0;
     }
 
+    fn new_item(&mut self) -> u32 {
+        self.new_item_c(true)
+    }
+
     fn remove_alive(&mut self, x: u32) {
         let i = self.alive_pos[x as usize] as usize;
         let last = *self.alive.last().unwrap();
@@ -204,10 +227,16 @@ impl Sim {
 
     fn random_alive(&mut self) -> Option<u32> {
         if self.alive.is_empty() {
-            None
-        } else {
-            Some(self.alive[self.rng.gen_range(0..self.alive.len())])
+            return None;
         }
+        // a random item that is not cold (rejection sampling)
+        for _ in 0..10_000 {
+            let x = self.alive[self.rng.gen_range(0..self.alive.len())];
+            if !self.cold[x as usize] {
+                return Some(x);
+            }
+        }
+        None
     }
 
     fn cands(&self, x: u32) -> Vec<u32> {
@@ -317,10 +346,11 @@ impl Sim {
         self.op_entries += 1;
     }
 
-    fn pad(&mut self, budget: &mut usize) {
+    /// Spend the rest of an address budget: productive walks (at most
+    /// `prod_cap` of them), then uniform addresses.
+    fn pad(&mut self, budget: &mut usize, prod_cap: usize) {
         while *budget > 0 {
-            let prod_cap = if self.cfg.ring > 0 { self.cfg.ring_r.saturating_sub(1) } else { usize::MAX };
-            if self.cfg.productive && self.prod_walks < prod_cap {
+            if self.prod_walks < prod_cap {
                 // A live stash item with a fresh state, if any. Under kill
                 // marks the placer knows which stash items are dead.
                 let movable: Vec<usize> = (0..self.stash.len())
@@ -407,7 +437,7 @@ impl Sim {
                     link = Some((self.cands(y), true));
                     self.kill(y);
                 }
-                let x = self.new_item();
+                let x = self.new_item_c(false);
                 if let Some(t) = self.walk(x, &mut budget, true) {
                     self.to_stash(t);
                 }
@@ -419,7 +449,14 @@ impl Sim {
             }
             OpKind::Dummy => {}
         }
-        self.pad(&mut budget);
+        let prod_cap = if !self.cfg.productive {
+            0
+        } else if self.cfg.ring > 0 {
+            self.cfg.ring_r.saturating_sub(1)
+        } else {
+            usize::MAX
+        };
+        self.pad(&mut budget, prod_cap);
         for _ in 0..self.cfg.sweep {
             let p = self.rng.gen_range(0..self.cfg.mu as u32);
             self.visit(p); // sweep visits check marks only; they write nothing
@@ -497,6 +534,14 @@ impl Sim {
             }
         }
         self.stash = kept;
+        if self.cfg.merge_walks > 0 {
+            // productive walks at the rewrite; leftovers return to the stash
+            let mut budget = self.cfg.merge_walks * self.cfg.alpha;
+            self.prod_walks = 0;
+            let before = self.st.moves;
+            self.pad(&mut budget, usize::MAX);
+            self.st.merge_moves += self.st.moves - before;
+        }
         let live = self.stash.len();
         self.st.boundaries += 1;
         self.st.boundary_live_sum += live as u64;
@@ -544,9 +589,22 @@ impl Sim {
     }
 
     pub fn run_ops(&mut self, n: usize) {
-        for _ in 0..n {
+        for i in 0..n {
             let k = self.choose_kind();
             self.op(k);
+            if self.cfg.stop_stash > 0 && self.stash.len() > self.cfg.stop_stash {
+                println!("stopped ops={} stash={} (more than stop_stash = {})", i + 1, self.stash.len(), self.cfg.stop_stash);
+                break;
+            }
+            if self.cfg.trace > 0 && (i + 1) % self.cfg.trace == 0 {
+                let ex = self.alive.iter().filter(|&&x| (!self.used[x as usize] & self.smask) == 0).count();
+                let used: u64 = self.alive.iter().map(|&x| (self.used[x as usize] & self.smask).count_ones() as u64).sum();
+                println!(
+                    "trace ops={} stash={} stash_max_so_far={} exhausted_items={:.4} mean_states_used={:.2} rebuilds={}",
+                    i + 1, self.stash.len(), self.st.stash_max, ex as f64 / self.alive.len().max(1) as f64,
+                    used as f64 / self.alive.len().max(1) as f64, self.st.rebuilds
+                );
+            }
         }
     }
 
@@ -643,12 +701,17 @@ impl Sim {
             );
             let _ = writeln!(
                 o,
-                "with sigma={}: records refreshed per op per server = alpha + r + sigma/B = {:.2} (vs alpha + sigma = {}); reader downloads sigma + rB = {} slots (vs {})",
-                sigma,
-                self.cfg.alpha as f64 + r as f64 + sigma as f64 / b as f64,
-                self.cfg.alpha + sigma,
+                "with sigma={sigma}: record-shuffle sources per op per server = {:.2} (alpha + 1 + r{} + (sigma + rB{})/B); reader downloads sigma + rB = {} slots; productive moves at rewrites per op = {:.3}",
+                {
+                    let a = self.cfg.alpha as f64;
+                    let per_op = a + 1.0 + r as f64 + if self.cfg.productive { sigma as f64 } else { 0.0 };
+                    let merge = (sigma + r * b + self.cfg.merge_walks * self.cfg.alpha) as f64;
+                    per_op + merge / b as f64
+                },
+                if self.cfg.productive { " + sigma, for the per-op productive walk" } else { "" },
+                if self.cfg.merge_walks > 0 { " + the merge walks' addresses" } else { "" },
                 sigma + r * b,
-                sigma
+                st.merge_moves as f64 / n
             );
         }
         o

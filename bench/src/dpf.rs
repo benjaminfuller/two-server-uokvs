@@ -174,3 +174,179 @@ pub fn eval_read(prg: &Prg, k: &Key, db: &[u8], l: usize) -> Vec<u8> {
     }
     out.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
+
+// ------------------------------------------------------------------ additive DPF over F_p^t
+
+impl Prg {
+    /// Convert a leaf seed to `out.len()` elements of F_p (p = 2^61 - 1).
+    #[inline]
+    pub fn convert_fp(&self, s: u128, out: &mut [u64], scratch: &mut Vec<Block>) {
+        let nb = out.len().div_ceil(2);
+        scratch.clear();
+        for i in 0..nb {
+            scratch.push(Block::from((s ^ (i as u128) << 1).to_le_bytes()));
+        }
+        self.convert.encrypt_blocks(scratch);
+        for (i, o) in out.iter_mut().enumerate() {
+            let y = u128::from_le_bytes(scratch[i / 2].into()) ^ (s ^ ((i / 2) as u128) << 1);
+            *o = crate::fp::red((y >> (64 * (i & 1))) as u64);
+        }
+    }
+}
+
+/// A DPF key whose outputs are additive shares in F_p^t.
+#[derive(Clone)]
+pub struct KeyFp {
+    pub party: u8,
+    pub seed: u128,
+    pub t: u8,
+    pub cw: Vec<(u128, u8, u8)>,
+    pub final_cw: Vec<u64>,
+}
+
+/// Keys for the point function alpha -> beta in F_p^t on a domain of 2^nbits:
+/// the two parties' outputs add up to beta at alpha and to 0 elsewhere.
+pub fn keygen_fp(prg: &Prg, alpha: u64, beta: &[u64], nbits: u32, rng: &mut impl RngCore) -> (KeyFp, KeyFp) {
+    use crate::fp;
+    let (k0, k1) = keygen(prg, alpha, &[], nbits, rng);
+    // walk the tree again to find the final seeds and control bits at alpha
+    let leaf = |k: &Key| {
+        let (mut s, mut t) = (k.seed, k.t);
+        for (i, &(scw, tlcw, trcw)) in k.cw.iter().enumerate() {
+            let a = ((alpha >> (nbits - 1 - i as u32)) & 1) as u8;
+            let (sl, tl, sr, tr) = prg.expand(s);
+            let (mut ns, mut nt) = if a == 0 { (sl, tl) } else { (sr, tr) };
+            if t == 1 {
+                ns ^= scw;
+                nt ^= if a == 0 { tlcw } else { trcw };
+            }
+            s = ns;
+            t = nt;
+        }
+        (s, t)
+    };
+    let (s0, _t0) = leaf(&k0);
+    let (s1, t1) = leaf(&k1);
+    let m = beta.len();
+    let mut c0 = vec![0u64; m];
+    let mut c1 = vec![0u64; m];
+    let mut scratch = Vec::new();
+    prg.convert_fp(s0, &mut c0, &mut scratch);
+    prg.convert_fp(s1, &mut c1, &mut scratch);
+    let cw: Vec<u64> = (0..m)
+        .map(|i| {
+            let v = fp::add(fp::sub(beta[i], c0[i]), c1[i]);
+            if t1 == 1 { fp::neg(v) } else { v }
+        })
+        .collect();
+    let mk = |k: Key, party: u8| KeyFp { party, seed: k.seed, t: k.t, cw: k.cw, final_cw: cw.clone() };
+    (mk(k0, 0), mk(k1, 1))
+}
+
+/// Full-domain evaluation: add this party's output at every x < n into
+/// `acc[x * t .. (x + 1) * t]` (t = beta length). The server's work for one
+/// kill-mark write. Leaves are converted in batches so that AES pipelines.
+pub fn eval_fp_add(prg: &Prg, k: &KeyFp, acc: &mut [u64], n: usize) {
+    eval_fp_add_strided(prg, k, acc, n, k.final_cw.len(), 0);
+}
+
+/// As `eval_fp_add`, but leaf x adds into `acc[x * stride + off ..][..t]`.
+pub fn eval_fp_add_strided(prg: &Prg, k: &KeyFp, acc: &mut [u64], n: usize, stride: usize, off: usize) {
+    use crate::fp;
+    let m = k.final_cw.len();
+    let plain = Key { seed: k.seed, t: k.t, cw: k.cw.clone(), final_cw: Vec::new() };
+    let (s, t) = eval_leaves(prg, &plain);
+    let nb = m.div_ceil(2);
+    const CH: usize = 512;
+    let mut blocks: Vec<Block> = Vec::with_capacity(CH * nb);
+    let n = n.min(s.len());
+    let mut x0 = 0;
+    while x0 < n {
+        let x1 = (x0 + CH).min(n);
+        blocks.clear();
+        for x in x0..x1 {
+            for i in 0..nb {
+                blocks.push(Block::from((s[x] ^ (i as u128) << 1).to_le_bytes()));
+            }
+        }
+        prg.convert.encrypt_blocks(&mut blocks);
+        for x in x0..x1 {
+            let row = &mut acc[x * stride + off..x * stride + off + m];
+            for i in 0..m {
+                let bi = (x - x0) * nb + i / 2;
+                let y = u128::from_le_bytes(blocks[bi].into()) ^ (s[x] ^ ((i / 2) as u128) << 1);
+                let mut v = fp::red((y >> (64 * (i & 1))) as u64);
+                if t[x] == 1 {
+                    v = fp::add(v, k.final_cw[i]);
+                }
+                if k.party == 1 {
+                    v = fp::neg(v);
+                }
+                row[i] = fp::add(row[i], v);
+            }
+        }
+        x0 = x1;
+    }
+}
+
+/// One server's work for a batch of DPF reads over the same database: the
+/// control bits of every key, then a single pass over the rows that XORs each
+/// row into the answer of every key whose bit is set.
+pub fn eval_read_multi(prg: &Prg, keys: &[Key], db: &[u8], l: usize) -> Vec<Vec<u8>> {
+    let bits: Vec<Vec<u8>> = keys.iter().map(|k| eval_leaves(prg, k).1).collect();
+    let words = l / 8;
+    let mut out = vec![vec![0u64; words]; keys.len()];
+    for (x, row) in db.chunks(l).enumerate() {
+        for (q, b) in bits.iter().enumerate() {
+            if b[x] == 1 {
+                for (o, w) in out[q].iter_mut().zip(row.chunks_exact(8)) {
+                    *o ^= u64::from_le_bytes(w.try_into().unwrap());
+                }
+            }
+        }
+    }
+    out.into_iter().map(|v| v.iter().flat_map(|w| w.to_le_bytes()).collect()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    #[test]
+    fn additive_dpf() {
+        let prg = Prg::new();
+        let mut rng = StdRng::seed_from_u64(5);
+        for nbits in [1u32, 4, 9] {
+            let n = 1usize << nbits;
+            for _ in 0..10 {
+                let alpha = rng.gen_range(0..n as u64);
+                let beta: Vec<u64> = (0..5).map(|_| crate::fp::red(rng.r#gen())).collect();
+                let (k0, k1) = keygen_fp(&prg, alpha, &beta, nbits, &mut rng);
+                let mut acc = vec![0u64; n * 5];
+                eval_fp_add(&prg, &k0, &mut acc, n);
+                eval_fp_add(&prg, &k1, &mut acc, n);
+                for x in 0..n {
+                    let want: Vec<u64> = if x as u64 == alpha { beta.clone() } else { vec![0; 5] };
+                    assert_eq!(&acc[x * 5..x * 5 + 5], &want[..], "x={x} alpha={alpha}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_read() {
+        let prg = Prg::new();
+        let mut rng = StdRng::seed_from_u64(6);
+        let (n, l) = (300usize, 64usize);
+        let db: Vec<u8> = (0..n * l).map(|_| rng.r#gen()).collect();
+        let alphas: Vec<u64> = (0..7).map(|_| rng.gen_range(0..n as u64)).collect();
+        let (ka, kb): (Vec<Key>, Vec<Key>) = alphas.iter().map(|&a| keygen(&prg, a, &[], 9, &mut rng)).unzip();
+        let ra = eval_read_multi(&prg, &ka, &db, l);
+        let rb = eval_read_multi(&prg, &kb, &db, l);
+        for (i, &a) in alphas.iter().enumerate() {
+            let got: Vec<u8> = ra[i].iter().zip(&rb[i]).map(|(x, y)| x ^ y).collect();
+            assert_eq!(&got[..], &db[a as usize * l..(a as usize + 1) * l]);
+        }
+    }
+}

@@ -1,0 +1,286 @@
+//! Two-server MKSE benchmark.
+//!
+//!   walk-check   the 2PC walk against the plaintext reference, operation by
+//!                operation (small tables)
+//!   walk-bench   cost of the 2PC walk per operation at a given table size
+//!   mkse         the MKSE workload (Enron or synthetic) on the two-server
+//!                design: 2PC ValMap operations, DPF reads (see `mkse.rs`)
+//!
+//! Arguments are key=value, except for `mkse`, which takes the `--flag value`
+//! options of `uokvs_bench design` (plus its own, see `mkse.rs`).
+
+use mkse2::apply::{ApplyCost, Records};
+use mkse2::walk::{random_item, Coins, Cost, MergeCoins, OpIn, RefTable, SharedTable, WCfg};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::collections::HashMap;
+use std::time::Instant;
+
+fn args(v: &[String]) -> HashMap<String, String> {
+    v.iter()
+        .map(|s| {
+            let (k, x) = s.split_once('=').expect("arguments are key=value");
+            (k.to_string(), x.to_string())
+        })
+        .collect()
+}
+fn get(a: &HashMap<String, String>, k: &str, d: usize) -> usize {
+    a.get(k).map(|v| v.parse().expect("bad integer")).unwrap_or(d)
+}
+fn getf(a: &HashMap<String, String>, k: &str, d: f64) -> f64 {
+    a.get(k).map(|v| v.parse().expect("bad number")).unwrap_or(d)
+}
+
+fn wcfg(a: &HashMap<String, String>, mu: usize) -> WCfg {
+    WCfg {
+        mu: get(a, "mu", mu),
+        s: get(a, "s", 8),
+        alpha: get(a, "alpha", 10),
+        t: get(a, "t", 8),
+        sigma: get(a, "sigma", 64),
+        r: get(a, "r", 1),
+        ring_b: get(a, "B", 32),
+        productive: get(a, "productive", 0) == 1,
+        merge_walks: get(a, "merge_walks", 1),
+    }
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    let cmd = argv.get(1).map(|s| s.as_str()).unwrap_or("");
+    let a = if cmd == "mkse" { HashMap::new() } else { args(argv.get(2..).unwrap_or(&[])) };
+    match cmd {
+        "walk-check" => walk_check(&a),
+        "walk-bench" => walk_bench(&a),
+        "mkse" => mkse2::mkse::run(argv.get(2..).unwrap_or(&[])),
+        _ => {
+            eprintln!(
+                "usage: mkse2 <walk-check|walk-bench> [key=value ...] | mkse2 mkse [--flag value ...]\n\
+                 walk-check: mu=512 s=8 alpha=10 t=8 sigma=32 r=1 B=8 productive=0 merge_walks=1 load=0.45 ops=3000 kill=0.4 dummy=0.2 seed=1\n\
+                 walk-bench: mu=262144 s=8 alpha=10 t=8 sigma=64 r=1 B=32 productive=0 merge_walks=1 load=0.45 ops=200 kill=0.5 seed=1"
+            );
+            std::process::exit(2)
+        }
+    }
+}
+
+/// Fill a reference table to `load` by insert operations (with ring merges).
+fn fill(cfg: &WCfg, load: f64, rng: &mut StdRng, coins: &mut StdRng) -> (RefTable, Vec<(Vec<u64>, u64)>) {
+    let mut r = RefTable::new(cfg.clone());
+    let mut alive = Vec::new();
+    let target = (load * cfg.mu as f64) as usize;
+    while alive.len() < target {
+        let it = random_item(cfg, rng);
+        alive.push(it.clone());
+        let c = Coins::draw(cfg, coins);
+        r.op(&OpIn { insert: Some(it), kill: None }, &c);
+        if r.ops % cfg.ring_b == 0 {
+            r.merge(&MergeCoins::draw(cfg, coins));
+        }
+    }
+    (r, alive)
+}
+
+fn pick_op(a: &HashMap<String, String>, alive: &mut Vec<(Vec<u64>, u64)>, cfg: &WCfg, rng: &mut StdRng) -> OpIn {
+    let (mut pk, pd) = (getf(a, "kill", 0.4), getf(a, "dummy", 0.2));
+    // keep the load near its target: above it, every insert deletes a key
+    if alive.len() as f64 >= getf(a, "load", 0.45) * cfg.mu as f64 {
+        pk = 1.0;
+    }
+    let u: f64 = rng.r#gen();
+    if u < pd {
+        return OpIn::default();
+    }
+    // an insert, with the deletion of a random live key with probability pk
+    // (an MKSE flush: a fresh chunk key and the superseded one)
+    let kill = if rng.r#gen::<f64>() < pk && !alive.is_empty() {
+        let i = rng.gen_range(0..alive.len());
+        Some(alive.swap_remove(i))
+    } else {
+        None
+    };
+    let it = random_item(cfg, rng);
+    alive.push(it.clone());
+    OpIn { insert: Some(it), kill }
+}
+
+fn walk_check(a: &HashMap<String, String>) {
+    let mut cfg = wcfg(a, 512);
+    if !a.contains_key("sigma") {
+        cfg.sigma = 32;
+    }
+    if !a.contains_key("B") {
+        cfg.ring_b = 8;
+    }
+    let ops = get(a, "ops", 3000);
+    let seed = get(a, "seed", 1) as u64;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut coins = StdRng::seed_from_u64(seed + 1);
+    let mut krng = StdRng::seed_from_u64(seed + 2);
+    let (mut r, mut alive) = fill(&cfg, getf(a, "load", 0.45), &mut rng, &mut coins);
+    let mut sh = SharedTable::from_ref(&r, seed + 3);
+    sh.check_against(&r, None).expect("setup");
+    let mut rec = Records::from_ref(&r, get(a, "L", 4), seed + 4);
+    println!("# walk-check {cfg:?} ops={ops}: setup load {:.3}, stash {}", r.live() as f64 / cfg.mu as f64, r.stash_live());
+    let t0 = Instant::now();
+    let mut rounds_max = 0;
+    let mut merge_moves = 0usize;
+    for i in 0..ops {
+        let inp = pick_op(a, &mut alive, &cfg, &mut rng);
+        let c = Coins::draw(&cfg, &mut coins);
+        let ro = r.op(&inp, &c);
+        let (so, dest, cost) = sh.op(&inp, &c, &mut krng);
+        rounds_max = rounds_max.max(cost.rounds);
+        assert_eq!(so.revealed, ro.revealed, "op {i}: revealed positions differ");
+        assert_eq!(so.dset, ro.dset, "op {i}: distinct buckets differ");
+        assert_eq!(so.ring_overflow, ro.ring_overflow, "op {i}: ring overflow differs");
+        let dsrc: Vec<usize> = dest.iter().map(|w| one_hot(w)).collect();
+        assert_eq!(dsrc, ro.dest_src, "op {i}: destination sources differ");
+        if let Err(e) = sh.check_against(&r, Some(&so.dset)) {
+            panic!("op {i}: {e}");
+        }
+        let nr = inp.insert.as_ref().map(|(_, tag)| rec.new_item(*tag));
+        rec.apply_op(&mut sh.m, &cfg, &so, &dest, nr, true);
+        for &p in &so.dset {
+            if r.bk[p].real {
+                assert!(rec.holds(p, r.bk[p].tag), "op {i}: the record of bucket {p} does not hold its occupant");
+            }
+        }
+        if r.ops % cfg.ring_b == 0 {
+            let mc = MergeCoins::draw(&cfg, &mut coins);
+            let rm = r.merge(&mc);
+            let (sm, ss, _) = sh.merge(&mc);
+            assert_eq!(sm.revealed, rm.revealed, "op {i}: merge walks revealed different positions");
+            assert_eq!(sm.dset, rm.dset, "op {i}: merge walks' buckets differ");
+            let ssrc: Vec<usize> = ss.iter().map(|w| one_hot(w)).collect();
+            assert_eq!(ssrc, rm.dest_src, "op {i}: merge sources differ");
+            if let Err(e) = sh.check_against(&r, Some(&sm.dset)) {
+                panic!("op {i} (merge): {e}");
+            }
+            rec.apply_merge(&mut sh.m, &sm.dset, &ss, true);
+            for (k, e) in r.stash.iter().enumerate() {
+                if e.real {
+                    assert!(rec.stash_holds(k, e.tag), "op {i}: stash record {k} does not hold its item");
+                }
+            }
+            for &p in &sm.dset {
+                if r.bk[p].real {
+                    assert!(rec.holds(p, r.bk[p].tag), "op {i}: after the merge, bucket {p}'s record does not hold its occupant");
+                }
+            }
+            merge_moves += sm.revealed.len();
+        }
+        if i % 500 == 499 {
+            sh.check_against(&r, None).unwrap_or_else(|e| panic!("op {i} (full check): {e}"));
+        }
+    }
+    sh.check_against(&r, None).expect("final full check");
+    println!(
+        "ok  {ops} operations match the reference ({:.1}s): revealed positions, buckets, marks, stash, ring, record sources; every record decrypts to its item after the shuffles; \
+         load {:.3}, stash {} live, most marks in a field at a visit {} (t = {}, overflows {}), ring overflows {}, stash overflows {}, rounds per op up to {}, merge-walk addresses {}",
+        t0.elapsed().as_secs_f64(), r.live() as f64 / cfg.mu as f64, r.stash_live(), r.max_marks, cfg.t, r.mark_overflow,
+        r.ring_overflow, r.stash_overflow, rounds_max, merge_moves
+    );
+}
+
+fn one_hot(w: &[mkse2::mpc::B]) -> usize {
+    let mut src = usize::MAX;
+    for (i, b) in w.iter().enumerate() {
+        let v = b.val();
+        if v != 0 {
+            assert!(v.count_ones() == 1 && src == usize::MAX, "not one-hot");
+            src = i * 64 + v.trailing_zeros() as usize;
+        }
+    }
+    src
+}
+
+fn walk_bench(a: &HashMap<String, String>) {
+    let cfg = wcfg(a, 1 << 18);
+    let ops = get(a, "ops", 200);
+    let seed = get(a, "seed", 1) as u64;
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut coins = StdRng::seed_from_u64(seed + 1);
+    let mut krng = StdRng::seed_from_u64(seed + 2);
+    let t = Instant::now();
+    let (r, mut alive) = fill(&cfg, getf(a, "load", 0.45), &mut rng, &mut coins);
+    let mut sh = SharedTable::from_ref(&r, seed + 3);
+    let l = get(a, "L", 256);
+    // contents do not matter for cost: records are created on first use
+    let mut rec = Records::new(l, cfg.sigma, seed + 4);
+    rec.pad_ring(sh.ring.len());
+    drop(r);
+    println!("# walk-bench {cfg:?} L={l}: fill and share {:.1}s", t.elapsed().as_secs_f64());
+    let (mut ap, mut apm) = (ApplyCost::default(), ApplyCost::default());
+    let mut tot = Cost::default();
+    let mut mtot = Cost::default();
+    let mut merges = 0;
+    let mut rmax = 0;
+    for _ in 0..ops {
+        let mut inp = pick_op(a, &mut alive, &cfg, &mut rng);
+        if inp.insert.is_none() {
+            inp = OpIn::default();
+        }
+        let c = Coins::draw(&cfg, &mut coins);
+        let (so, dest, cost) = sh.op(&inp, &c, &mut krng);
+        rmax = rmax.max(cost.rounds);
+        add(&mut tot, &cost);
+        let nr = inp.insert.as_ref().map(|(_, tag)| rec.new_item(*tag));
+        let ac = rec.apply_op(&mut sh.m, &cfg, &so, &dest, nr, false);
+        add_apply(&mut ap, &ac);
+        if sh.ops % cfg.ring_b == 0 {
+            let mcn = MergeCoins::draw(&cfg, &mut coins);
+            let (sm, ss, mc) = sh.merge(&mcn);
+            merges += 1;
+            add(&mut mtot, &mc);
+            let ac = rec.apply_merge(&mut sh.m, &sm.dset, &ss, false);
+            add_apply(&mut apm, &ac);
+        }
+    }
+    let n = ops as f64;
+    let m = merges.max(1) as f64;
+    println!(
+        "per operation: {:.1} rounds (max {rmax}), {:.1} KB between the servers, {:.0} F_p triples, {:.0} AND triples, {:.0} daBits, {:.0} edaBits; \
+         2PC compute {:.1} ms (both servers), kill DPF evaluation {:.1} ms (both servers), owner upload {:.1} KB",
+        tot.rounds as f64 / n, tot.st.bytes as f64 / n / 1e3, tot.st.mults as f64 / n, tot.st.ands as f64 / n,
+        tot.st.dabits as f64 / n, tot.st.edabits as f64 / n, tot.mpc_s / n * 1e3, tot.dpf_s / n * 1e3, tot.owner_bytes as f64 / n / 1e3
+    );
+    println!(
+        "per ring merge (every {} ops): {:.0} rounds, {:.1} KB, 2PC compute {:.1} ms; amortized per op {:.1} rounds, {:.2} ms",
+        cfg.ring_b, mtot.rounds as f64 / m, mtot.st.bytes as f64 / m / 1e3, mtot.mpc_s / m * 1e3,
+        mtot.rounds as f64 / m / cfg.ring_b as f64, mtot.mpc_s / m / cfg.ring_b as f64 * 1e3
+    );
+    println!(
+        "record shuffle per op: {:.1} sources, {:.1} destinations, {:.1} record refreshes ({:.1} ms, both servers), {:.1} KB of records and {:.1} KB of control between the servers, {:.1} rounds",
+        ap.sources as f64 / n, ap.dests as f64 / n, ap.refreshes as f64 / n, ap.refresh_s / n * 1e3, ap.record_bytes as f64 / n / 1e3,
+        ap.ctl_bytes as f64 / n / 1e3, ap.rounds as f64 / n
+    );
+    println!(
+        "record shuffle per merge: {:.0} sources, {:.0} refreshes ({:.1} ms); amortized per op {:.1} refreshes, {:.1} ms, {:.1} KB",
+        apm.sources as f64 / m, apm.refreshes as f64 / m, apm.refresh_s / m * 1e3, apm.refreshes as f64 / m / cfg.ring_b as f64,
+        apm.refresh_s / m / cfg.ring_b as f64 * 1e3, apm.record_bytes as f64 / m / cfg.ring_b as f64 / 1e3
+    );
+    println!("ring overflows {}, stash overflows {}", sh.ring_overflow, sh.stash_overflow);
+}
+
+fn add_apply(t: &mut ApplyCost, c: &ApplyCost) {
+    t.sources += c.sources;
+    t.dests += c.dests;
+    t.refreshes += c.refreshes;
+    t.record_bytes += c.record_bytes;
+    t.ctl_bytes += c.ctl_bytes;
+    t.rounds += c.rounds;
+    t.refresh_s += c.refresh_s;
+    t.other_s += c.other_s;
+}
+
+fn add(t: &mut Cost, c: &Cost) {
+    t.rounds += c.rounds;
+    t.st.bytes += c.st.bytes;
+    t.st.mults += c.st.mults;
+    t.st.ands += c.st.ands;
+    t.st.dabits += c.st.dabits;
+    t.st.edabits += c.st.edabits;
+    t.mpc_s += c.mpc_s;
+    t.dpf_s += c.dpf_s;
+    t.owner_bytes += c.owner_bytes;
+}

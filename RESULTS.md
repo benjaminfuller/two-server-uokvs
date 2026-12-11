@@ -95,3 +95,37 @@ column is from `results/ben-20261210-1214`.
 - **Safety.** No deleted item was placed back (resurrections = 0).
 - **When it helps.** The ring cuts refreshes 21× (s = 6, epoch mu), 11× (s = 6, epoch mu/2) and 4.4× (s = 8). It adds rB slots per read.
 - **Earlier ring runs.** The "live stash at a rewrite" in `results/ben-20261210-1324` misses the stash a rebuild leaves, so it understates σ and shrinks as B grows. Ignore that column there; the other columns are valid.
+
+## Productive padding at ring merges (mu = 2^20, container, 2 cores)
+
+`sim stash` with kill marks, the landing ring (B = 32), epoch mu, 4 mu operations.
+"Per op" is productive padding inside every operation (one walk at most);
+"merge walks W" runs productive walks only at each ring merge, with a budget of
+W * alpha addresses. Sources = records each server refreshes per operation in
+the record shuffle (per-op productive padding must take all sigma stash records
+as sources, because the moved item comes from a secret stash slot).
+
+| s | epoch | productive padding | live stash at a rewrite: mean / max | shuffle sources per op |
+| --- | --- | --- | --- | --- |
+| 8 | mu | none | 211 / 383 | 27.0 |
+| 8 | mu | per op | 6.1 / 58 | 74.8 |
+| 8 | mu | merge walks 1 | 5.2 / 52 | 16.9 |
+| 8 | mu | merge walks 2 | 5.4 / 50 | 17.2 |
+| 8 | mu | merge walks 4 | 5.1 / 57 | 18.0 |
+| 8 | mu/2 | per op | 0.7 / 66 | 83.1 |
+| 8 | mu/2 | merge walks 1 | 0.9 / 54 | 17.0 |
+| 6 | mu | per op | 183 / 762 | 800.8 |
+| 6 | mu | merge walks 1 | 182 / 702 | 37.3 |
+| 6 | mu/2 | per op | 56 / 176 | 196.5 |
+| 6 | mu/2 | merge walks 1 | 61 / 168 | 20.6 |
+
+- One merge walk (alpha addresses every 32 operations) keeps the stash where per-operation productive padding keeps it, at a fraction of the shuffle cost. More merge walks do not help: stash inflow is about 7e-4 items per operation.
+- Without productive walks inside operations, an operation's only possible leftover is its own item, so one ring slot per operation (r = 1) suffices; no run had more than one.
+
+The 2PC walk at mu = 2^18 (`mkse2 walk-bench`, s = 8, sigma = 64, B = 32,
+both servers' compute on this container): with per-op productive padding (r = 2),
+154 record refreshes per operation (718 ms) plus 6.5 amortized at merges; with
+one merge walk (r = 1), 24 per operation (73 ms) plus 6.6 at merges (21 ms).
+The kill-mark DPFs (s full-domain evaluations per operation, 280-420 ms) are
+now the largest cost; 2PC compute is under 1 ms and 227 rounds per operation
+plus 22 amortized at merges.

@@ -1,5 +1,5 @@
 [workspace]
-members = ["sim", "bench"]
+members = ["sim", "bench", "mkse2"]
 resolver = "2"
 
 [profile.release]

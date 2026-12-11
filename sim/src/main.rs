@@ -29,6 +29,9 @@ fn usage() -> ! {
          common keys: mu=65536 s=4 alpha=10 load=0.5 ops=<4*mu> epoch=<mu> seed=1\n\
          \x20            productive=0|1 killmarks=0|1 sweep=0 mix=insert,update,delete,dummy\n\
          \x20            ring=0 (B: rewrite the visible stash every B ops) ring_r=2\n\
+         \x20            merge_walks=0 (productive walks at each rewrite, budget merge_walks*alpha)\n\
+         \x20            cold=0 (fraction of items never deleted or updated) trace=0 (progress every N ops)\n\
+         \x20            stop_stash=0 (stop once the stash exceeds this)\n\
          uniformity:  bins=256\n\
          relay keys:  mu=20000 s=4,8,16 alpha=10 load=0.5 horizon=3.0 seed=2"
     );
@@ -55,6 +58,10 @@ fn cfg_from(a: &Args) -> Cfg {
         mix: [mix[0], mix[1], mix[2], mix[3]],
         ring: a.usize("ring", 0),
         ring_r: a.usize("ring_r", 2),
+        merge_walks: a.usize("merge_walks", 0),
+        cold: a.f64("cold", 0.0),
+        trace: a.usize("trace", 0),
+        stop_stash: a.usize("stop_stash", 0),
     }
 }
 

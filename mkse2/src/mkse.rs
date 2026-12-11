@@ -1,0 +1,415 @@
+//! `mkse2 mkse`: the MKSE workload of `updatable-okvs` (Enron or synthetic,
+//! replayed by `mkse::workload::replay`) run on the full two-server design.
+//!
+//! What is real and what is not:
+//!  * the workload, the log, the batch schedule, ValMap placement and the
+//!    DocMap rows come from `MkseLog` (random walk, s = 8, alpha = 10 by default);
+//!  * every ValMap operation is run as the 2PC walk (`walk.rs`) on a shared
+//!    table of the same size and load, with kill DPFs, the landing ring and
+//!    productive walks at each ring merge, followed by the record shuffle
+//!    (`apply.rs`) — for the
+//!    first `twopc-ops` operations; later operations are charged the measured
+//!    mean (every operation costs the same: they are oblivious). An MKSE
+//!    commit inserts a fresh chunk key and deletes the one it supersedes, so a
+//!    real operation is an insert plus a kill of a random live key;
+//!  * searches read ValMap with two-server DPF (one pass for all s candidates
+//!    of all chunks) and DocMap with DPF over a cuckoo batch code (and, for
+//!    comparison, one multi-key pass), on databases holding MkseLog's current
+//!    ciphertexts, and every answer is checked against the database;
+//!  * not measured: the class-group KEM of the record refresh (a placeholder),
+//!    joint rebuilds, and network time (rounds and bytes are reported).
+
+use crate::apply::{ApplyCost, Records};
+use crate::reads::{read_multi, BatchCode, Db, ReadCost};
+use crate::walk::{random_item, Coins, Cost, MergeCoins, OpIn, RefTable, SharedTable, WCfg};
+use bench::dpf;
+use mkse::mkse_log::{Action, MkseLog};
+use mkse::workload::{log_cfg, replay, setup_multimap, workload, Args, Event, ReplayOpts, ReplayState};
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::time::Instant;
+
+/// Defaults of the two-server design (used unless given on the command line).
+const DEFAULTS: &[(&str, &str)] = &[
+    ("evict", "rw"),
+    ("alpha", "10"),
+    ("s", "8"),
+    // MkseLog's own stash (owner-side placement, no kill marks or productive
+    // padding): large so the replay never halts; the 2PC table has its own
+    ("sigma", "8192"),
+    ("search-every", "20000"),
+    ("search-sample", "4"),
+    ("snap-every", "100000"),
+];
+
+struct Acc {
+    ops_run: usize,
+    ops_charged: usize,
+    op: Cost,
+    merges: usize,
+    merge: Cost,
+    ap: ApplyCost,
+    apm: ApplyCost,
+}
+
+fn add(t: &mut Cost, c: &Cost) {
+    t.rounds += c.rounds;
+    t.st.bytes += c.st.bytes;
+    t.st.mults += c.st.mults;
+    t.st.ands += c.st.ands;
+    t.st.dabits += c.st.dabits;
+    t.st.edabits += c.st.edabits;
+    t.mpc_s += c.mpc_s;
+    t.dpf_s += c.dpf_s;
+    t.owner_bytes += c.owner_bytes;
+}
+
+fn add_apply(t: &mut ApplyCost, c: &ApplyCost) {
+    t.sources += c.sources;
+    t.dests += c.dests;
+    t.refreshes += c.refreshes;
+    t.record_bytes += c.record_bytes;
+    t.ctl_bytes += c.ctl_bytes;
+    t.rounds += c.rounds;
+    t.refresh_s += c.refresh_s;
+    t.other_s += c.other_s;
+}
+
+fn csv(path: &str, header: &str) -> BufWriter<File> {
+    if let Some(d) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(d).ok();
+    }
+    let mut w = BufWriter::new(File::create(path).expect("create csv"));
+    writeln!(w, "{header}").unwrap();
+    w
+}
+
+pub fn run(argv: &[String]) {
+    let mut a = Args::parse(argv);
+    for (k, v) in DEFAULTS {
+        a.0.entry(k.to_string()).or_insert(v.to_string());
+    }
+    let label = a.s("label", "mkse2");
+    let pre = a.s("out-prefix", "results/mkse2/run");
+    let mut rng = StdRng::seed_from_u64(a.u("seed", 1) as u64);
+    let wl = workload(&a, &mut rng);
+    let cfg = log_cfg(&a, &wl);
+    let (mm_build, all_kw) = setup_multimap(&wl);
+    let t = Instant::now();
+    let mut m = MkseLog::setup(cfg.clone(), &mm_build, &all_kw, &wl.lens, wl.default_len, &mut rng);
+    println!(
+        "[{label}] {} keywords, {} documents ({} at setup); ValMap mu={} (s={}, alpha={}, {:?}), load {:.3}; DocMap {} rows of {} B; MkseLog setup {:.1}s",
+        all_kw.len(), wl.docs.len(), wl.nb, cfg.val.mu, cfg.val.s, cfg.val.alpha, cfg.val.evict, m.val.load(), m.doc_mu(),
+        cfg.doc_row_cipher_bytes(), t.elapsed().as_secs_f64()
+    );
+
+    // ---------------------------------------------------------------- 2PC table
+    let wc = WCfg {
+        mu: cfg.val.mu,
+        s: cfg.val.s,
+        alpha: cfg.val.alpha,
+        t: a.u("t", 8),
+        sigma: a.u("ts-sigma", 64),
+        r: a.u("ring-r", 1),
+        ring_b: a.u("ring-b", 32),
+        productive: a.u("productive", 0) == 1,
+        merge_walks: a.u("merge-walks", 1),
+    };
+    let mut prng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0x2bc);
+    let mut coins = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0xc015);
+    let mut krng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0x4b11);
+    let t = Instant::now();
+    let mut rt = RefTable::new(wc.clone());
+    let mut alive: Vec<(Vec<u64>, u64)> = Vec::new();
+    let target = m.val.len();
+    while alive.len() < target {
+        let it = random_item(&wc, &mut prng);
+        alive.push(it.clone());
+        let c = Coins::draw(&wc, &mut coins);
+        rt.op(&OpIn { insert: Some(it), kill: None }, &c);
+        if rt.ops % wc.ring_b == 0 {
+            rt.merge(&MergeCoins::draw(&wc, &mut coins));
+        }
+    }
+    let mut sh = SharedTable::from_ref(&rt, a.u("seed", 1) as u64 ^ 0x5a);
+    drop(rt);
+    let l_rec = a.u("record-points", cfg.val_row_bytes().div_ceil(32));
+    let mut recs = Records::new(l_rec, wc.sigma, a.u("seed", 1) as u64 ^ 0x7ec);
+    recs.pad_ring(sh.ring.len());
+    let twopc_ops = a.u("twopc-ops", 256);
+    println!(
+        "[{label}] 2PC table {wc:?}: {} items, records of {} points ({} B); shared in {:.1}s; the first {} ValMap operations run in 2PC",
+        target, l_rec, l_rec * 32, t.elapsed().as_secs_f64(), twopc_ops
+    );
+
+    // ---------------------------------------------------------------- read databases
+    let mut erng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0xe4c);
+    let real_reads = a.u("reads", 1) == 1;
+    let t = Instant::now();
+    let mut vdb = Db::new(cfg.val.mu, cfg.val_row_bytes());
+    let mut ddb = Db::new(m.doc_mu(), cfg.doc_row_cipher_bytes());
+    let mut bc: Option<BatchCode> = None;
+    let doc_buckets = a.u("doc-buckets", 512);
+    if real_reads {
+        for p in 0..cfg.val.mu {
+            vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
+        }
+        for r in 0..m.doc_mu() {
+            ddb.set(r, &m.doc_row_cipher(r, &mut erng));
+        }
+        bc = Some(BatchCode::new(&ddb, doc_buckets, a.u("doc-w", 3)));
+        println!(
+            "[{label}] read databases: ValMap {:.2} GB, DocMap {:.2} GB, DocMap batch code ({} buckets, w = {}) {:.2} GB; built in {:.1}s",
+            vdb.bytes() as f64 / 1e9, ddb.bytes() as f64 / 1e9, doc_buckets, a.u("doc-w", 3),
+            bc.as_ref().unwrap().bytes() as f64 / 1e9, t.elapsed().as_secs_f64()
+        );
+    }
+    let prg = dpf::Prg::new();
+    let max_docs = a.u("max-docs-fetched", 100);
+    let max_vq = a.u("max-val-queries", 1024);
+
+    let mut wb = csv(&format!("{pre}_ops.csv"), "op,appends,real,rounds,bytes,mpc_ms,kill_dpf_ms,owner_bytes,refreshes,refresh_ms,record_bytes,shuffle_ctl_bytes,merge");
+    let mut wq = csv(
+        &format!("{pre}_search.csv"),
+        "appends,keyword,volume,chunks,val_keys,val_server_ms,val_up,val_down,stash_ring_down,docs,doc_rows,doc_bc_server_ms,doc_bc_rounds,doc_bc_up,doc_bc_down,doc_multi_server_ms,doc_multi_up,doc_multi_down",
+    );
+    let mut acc = Acc { ops_run: 0, ops_charged: 0, op: Cost::default(), merges: 0, merge: Cost::default(), ap: ApplyCost::default(), apm: ApplyCost::default() };
+    let (mut val_ops, mut real_ops, mut batches, mut doc_rows_written, mut rebuilds) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut vread, mut dread_bc, mut dread_multi) = (ReadCost::default(), ReadCost::default(), ReadCost::default());
+    let mut searches = 0usize;
+    let mut multi_n = 0usize;
+    let mut doc_rows_read = 0usize;
+    let mut srng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0x5ea);
+
+    let opts = ReplayOpts::from_args(&a);
+    // ValMap deletions come only from superseded chunks (user deletions append tombstones)
+    let kills0 = m.freed_superseded;
+    let mut kills_seen = m.freed_superseded;
+    let mut st = ReplayState::after_setup(&wl, &mm_build);
+    let search_sample = a.u("search-sample", 4);
+    // the multi-key DocMap pass (for comparison) is slow: run it on this many
+    // of the searches at each sampling point
+    let doc_multi = a.u("doc-multi", 1);
+    let t_replay = Instant::now();
+    let replay_s = replay(&mut m, &wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, _rng| match ev {
+        Event::Action { act, .. } => {
+            let kills = (m.freed_superseded - kills_seen) as usize;
+            kills_seen = m.freed_superseded;
+            on_action(
+                &act, &*m, &wc, &mut sh, &mut recs, &mut alive, &mut prng, &mut coins, &mut krng, &mut acc, twopc_ops, &mut wb,
+                &mut val_ops, &mut real_ops, &mut batches, kills,
+            );
+            if real_reads {
+                for b in &act.batches {
+                    for &p in &b.accessed {
+                        vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
+                    }
+                }
+                for &r in &act.doc_rows_written {
+                    let v = m.doc_row_cipher(r, &mut erng);
+                    ddb.set(r, &v);
+                    bc.as_mut().unwrap().set(r, &v);
+                }
+                if !act.rebuilds.is_empty() {
+                    for p in 0..m.val.prm.mu {
+                        vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
+                    }
+                }
+                if act.doc_compactions > 0 {
+                    for r in 0..m.doc_mu() {
+                        let v = m.doc_row_cipher(r, &mut erng);
+                        ddb.set(r, &v);
+                        bc.as_mut().unwrap().set(r, &v);
+                    }
+                }
+            }
+            doc_rows_written += act.doc_rows_written.len();
+            rebuilds += act.rebuilds.len();
+        }
+        Event::Search { .. } => {
+            if !real_reads {
+                return;
+            }
+            for si in 0..search_sample {
+                let w = &all_kw[srng.gen_range(0..all_kw.len())];
+                let sr = m.search(w);
+                let vq: Vec<usize> = sr.val_queries.iter().copied().take(max_vq).collect();
+                let (rows, vc) = read_multi(&prg, &vdb, &vq, &mut srng);
+                for (k, &p) in vq.iter().enumerate() {
+                    assert_eq!(&rows[k][..], vdb.row(p), "ValMap DPF read is wrong");
+                }
+                let nd = sr.doc_queries_per_doc.iter().take(max_docs).sum::<usize>();
+                let dq: Vec<usize> = sr.doc_queries.iter().copied().take(nd).collect();
+                let (mut bcc, mut mc) = (ReadCost::default(), ReadCost::default());
+                if !dq.is_empty() {
+                    let (rows, c) = bc.as_ref().unwrap().read(&prg, &dq, &mut srng);
+                    for (k, &r) in dq.iter().enumerate() {
+                        assert_eq!(&rows[k][..], ddb.row(r), "DocMap batch-code read is wrong");
+                    }
+                    bcc = c;
+                    if si < doc_multi {
+                        let (rows, c) = read_multi(&prg, &ddb, &dq, &mut srng);
+                        for (k, &r) in dq.iter().enumerate() {
+                            assert_eq!(&rows[k][..], ddb.row(r), "DocMap DPF read is wrong");
+                        }
+                        mc = c;
+                        multi_n += 1;
+                    }
+                }
+                let stash_ring = ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as u64;
+                writeln!(
+                    wq,
+                    "{},{w},{},{},{},{:.2},{},{},{},{},{},{:.2},{},{},{},{:.2},{},{}",
+                    m.total_appends, sr.volume, sr.chunks_queried, vq.len(), vc.server_s * 1e3, vc.up_bytes, vc.down_bytes, stash_ring,
+                    sr.doc_queries_per_doc.len().min(max_docs), dq.len(), bcc.server_s * 1e3, bcc.rounds, bcc.up_bytes, bcc.down_bytes,
+                    mc.server_s * 1e3, mc.up_bytes, mc.down_bytes
+                )
+                .unwrap();
+                acc_read(&mut vread, &vc);
+                acc_read(&mut dread_bc, &bcc);
+                acc_read(&mut dread_multi, &mc);
+                doc_rows_read += dq.len();
+                searches += 1;
+            }
+        }
+        Event::Snap => {}
+    });
+    let _ = t_replay;
+    wb.flush().unwrap();
+    wq.flush().unwrap();
+
+    // ---------------------------------------------------------------- summary
+    let appends = m.total_appends.max(1) as f64;
+    let n = acc.ops_run.max(1) as f64;
+    let mm = acc.merges.max(1) as f64;
+    let per_op_s = |c: &Cost, ap: &ApplyCost| c.mpc_s + c.dpf_s + ap.refresh_s + ap.other_s;
+    let op_s = per_op_s(&acc.op, &acc.ap) / n + per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64;
+    let op_bytes = (acc.op.st.bytes + acc.ap.record_bytes + acc.ap.ctl_bytes) as f64 / n
+        + (acc.merge.st.bytes + acc.apm.record_bytes + acc.apm.ctl_bytes) as f64 / mm / wc.ring_b as f64;
+    let ops_per_append = val_ops as f64 / appends;
+    let rtt = a.f("rtt-ms", 1.0);
+    let rounds = acc.op.rounds as f64 / n + acc.merge.rounds as f64 / mm / wc.ring_b as f64 + acc.ap.rounds as f64 / n;
+    let q = searches.max(1) as f64;
+    let mq = multi_n.max(1) as f64;
+    println!(
+        "[{label}] replay: {} appends in {:.1}s; {} batches, {} ValMap operations ({} real, {:.3} per append), {} rebuilds, {} DocMap rows written; MkseLog stash peak {}",
+        m.total_appends, replay_s, batches, val_ops, real_ops, ops_per_append, rebuilds, doc_rows_written, m.val.stash_peak
+    );
+    let kills = m.freed_superseded - kills0;
+    println!(
+        "[{label}] ValMap deletions: {kills} superseded chunks freed = {:.3} per ValMap operation, {:.3} per real operation, {:.5} per append; \
+         user deletions add tombstone postings and free no ValMap chunk",
+        kills as f64 / val_ops.max(1) as f64, kills as f64 / real_ops.max(1) as f64, kills as f64 / appends
+    );
+    println!(
+        "[{label}] 2PC ValMap operation (mean of {} run, {} more charged): {:.0} rounds ({:.0} ms at {rtt} ms RTT, before overlapping walks), \
+         {:.1} KB between the servers, both servers' compute {:.1} ms = 2PC {:.1} + kill DPFs {:.1} + record refreshes {:.1} ({:.1} refreshes) + shuffle control {:.1} + ring merge {:.1}; owner upload {:.1} KB",
+        acc.ops_run, acc.ops_charged, rounds, rounds * rtt, op_bytes / 1e3, op_s * 1e3, acc.op.mpc_s / n * 1e3, acc.op.dpf_s / n * 1e3,
+        acc.ap.refresh_s / n * 1e3, acc.ap.refreshes as f64 / n, acc.ap.other_s / n * 1e3,
+        (per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64) * 1e3, acc.op.owner_bytes as f64 / n / 1e3
+    );
+    println!(
+        "[{label}] per append: {:.2} ms of server compute (both servers) for ValMap, {:.2} KB between the servers; 2PC table stash overflows {}, ring overflows {}",
+        op_s * ops_per_append * 1e3, op_bytes * ops_per_append / 1e3, sh.stash_overflow, sh.ring_overflow
+    );
+    if searches > 0 {
+        println!(
+            "[{label}] searches ({searches}, every answer checked): ValMap {:.1} keys, {:.1} ms per server, {:.1} KB up, {:.1} KB down + stash and ring {:.1} KB; \
+             DocMap (up to {max_docs} documents, {:.1} rows): batch code {:.1} ms per server, {:.2} rounds, {:.1} KB up, {:.1} KB down; one multi-key pass ({multi_n} searches) {:.1} ms per server, {:.1} KB down",
+            vread.keys as f64 / q, vread.server_s / q * 1e3, vread.up_bytes as f64 / q / 1e3, vread.down_bytes as f64 / q / 1e3,
+            ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as f64 / 1e3,
+            doc_rows_read as f64 / q, dread_bc.server_s / q * 1e3, dread_bc.rounds as f64 / q, dread_bc.up_bytes as f64 / q / 1e3,
+            dread_bc.down_bytes as f64 / q / 1e3, dread_multi.server_s / mq * 1e3, dread_multi.down_bytes as f64 / mq / 1e3
+        );
+    }
+    let sp = a.s("summary", "results/mkse2/summary.csv");
+    let exists = std::path::Path::new(&sp).exists();
+    let mut sw = std::fs::OpenOptions::new().create(true).append(true).open(&sp).map(BufWriter::new).expect("summary");
+    if !exists {
+        writeln!(
+            sw,
+            "label,mu,s,alpha,t,ts_sigma,ring_r,ring_b,productive,merge_walks,appends,val_ops,ops_per_append,kills,ops_run,rounds_per_op,bytes_per_op,ms_per_op,mpc_ms,kill_dpf_ms,refresh_ms,refreshes_per_op,merge_ms_per_op,owner_kb_per_op,ms_per_append,kb_per_append,searches,val_keys,val_ms,val_down_kb,stash_ring_kb,doc_rows,doc_bc_ms,doc_bc_down_kb,doc_multi_ms,doc_multi_down_kb,stash_overflows,ring_overflows"
+        )
+        .unwrap();
+    }
+    writeln!(
+        sw,
+        "{label},{},{},{},{},{},{},{},{},{},{},{},{:.4},{kills},{},{:.1},{:.0},{:.2},{:.3},{:.2},{:.2},{:.1},{:.2},{:.2},{:.3},{:.2},{searches},{:.1},{:.2},{:.1},{:.1},{:.1},{:.2},{:.1},{:.2},{:.1},{},{}",
+        wc.mu, wc.s, wc.alpha, wc.t, wc.sigma, wc.r, wc.ring_b, wc.productive as u8, wc.merge_walks, m.total_appends, val_ops, ops_per_append, acc.ops_run,
+        rounds, op_bytes, op_s * 1e3, acc.op.mpc_s / n * 1e3, acc.op.dpf_s / n * 1e3, acc.ap.refresh_s / n * 1e3, acc.ap.refreshes as f64 / n,
+        per_op_s(&acc.merge, &acc.apm) / mm / wc.ring_b as f64 * 1e3, acc.op.owner_bytes as f64 / n / 1e3, op_s * ops_per_append * 1e3,
+        op_bytes * ops_per_append / 1e3, vread.keys as f64 / q, vread.server_s / q * 1e3, vread.down_bytes as f64 / q / 1e3,
+        ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as f64 / 1e3, doc_rows_read as f64 / q, dread_bc.server_s / q * 1e3,
+        dread_bc.down_bytes as f64 / q / 1e3, dread_multi.server_s / mq * 1e3, dread_multi.down_bytes as f64 / mq / 1e3, sh.stash_overflow, sh.ring_overflow
+    )
+    .unwrap();
+}
+
+fn acc_read(t: &mut ReadCost, c: &ReadCost) {
+    t.keys += c.keys;
+    t.rows_scanned += c.rows_scanned;
+    t.server_s += c.server_s;
+    t.up_bytes += c.up_bytes;
+    t.down_bytes += c.down_bytes;
+    t.rounds += c.rounds;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_action(
+    act: &Action, _m: &MkseLog, wc: &WCfg, sh: &mut SharedTable, recs: &mut Records, alive: &mut Vec<(Vec<u64>, u64)>,
+    prng: &mut StdRng, coins: &mut StdRng, krng: &mut StdRng, acc: &mut Acc, twopc_ops: usize, wb: &mut BufWriter<File>,
+    val_ops: &mut usize, real_ops: &mut usize, batches: &mut usize, mut kills: usize,
+) {
+    for b in &act.batches {
+        *batches += 1;
+        let k = b.real_ops + b.dummy_ops;
+        *val_ops += k;
+        *real_ops += b.real_ops;
+        for i in 0..k {
+            // the action's superseded chunks, on its first real operations
+            let kill_here = i < b.real_ops && kills > 0;
+            if kill_here {
+                kills -= 1;
+            }
+            if acc.ops_run >= twopc_ops {
+                acc.ops_charged += 1;
+                continue;
+            }
+            // a real operation commits a fresh chunk and, when it supersedes
+            // a partial chunk, deletes that one (MkseLog's reuse mode)
+            let inp = if i < b.real_ops {
+                let kill = if !kill_here || alive.is_empty() { None } else { Some(alive.swap_remove(prng.gen_range(0..alive.len()))) };
+                let it = random_item(wc, prng);
+                alive.push(it.clone());
+                OpIn { insert: Some(it), kill }
+            } else {
+                OpIn::default()
+            };
+            let c = Coins::draw(wc, coins);
+            let (so, dest, cost) = sh.op(&inp, &c, krng);
+            let nr = inp.insert.as_ref().map(|(_, tag)| recs.new_item(*tag));
+            let ac = recs.apply_op(&mut sh.m, wc, &so, &dest, nr, false);
+            add(&mut acc.op, &cost);
+            add_apply(&mut acc.ap, &ac);
+            acc.ops_run += 1;
+            let mut merged = 0;
+            if sh.ops % wc.ring_b == 0 {
+                let mcn = MergeCoins::draw(wc, coins);
+                let (sm, ss, mc) = sh.merge(&mcn);
+                let amc = recs.apply_merge(&mut sh.m, &sm.dset, &ss, false);
+                add(&mut acc.merge, &mc);
+                add_apply(&mut acc.apm, &amc);
+                acc.merges += 1;
+                merged = 1;
+            }
+            writeln!(
+                wb,
+                "{},{},{},{},{},{:.3},{:.3},{},{},{:.3},{},{},{merged}",
+                acc.ops_run, _m.total_appends, (i < b.real_ops) as u8, cost.rounds + ac.rounds, cost.st.bytes, cost.mpc_s * 1e3,
+                cost.dpf_s * 1e3, cost.owner_bytes, ac.refreshes, ac.refresh_s * 1e3, ac.record_bytes, ac.ctl_bytes
+            )
+            .unwrap();
+        }
+    }
+}
