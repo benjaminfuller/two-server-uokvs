@@ -25,7 +25,8 @@ use crate::walk::{random_item, Coins, Cost, MergeCoins, OpIn, RefTable, SharedTa
 use bench::dpf;
 use mkse::mkse_log::{Action, MkseLog};
 use mkse::workload::{log_cfg, replay, setup_multimap, workload, Args, Event, ReplayOpts, ReplayState};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
@@ -95,7 +96,11 @@ fn csv(path: &str, header: &str) -> BufWriter<File> {
 /// Dry run of the MKSE replay with `--k measure` (batches serve all due work,
 /// unpadded; the trajectory is the real run's as long as K covers it): the
 /// most real ValMap operations and the most superseded chunks of any batch.
-fn dry_caps(a: &Args) -> (usize, usize, usize) {
+/// K, the kill budget and the DocMap size after a repack come from a dry run
+/// of the same replay (batches have their own randomness, so the trajectory
+/// is the same): (max real ops in a batch, max superseded chunks in a batch,
+/// batches, max live DocMap rows right after a repack)
+fn dry_caps(a: &Args) -> (usize, usize, usize, usize) {
     let mut d = Args(a.0.clone());
     d.0.insert("k".into(), "measure".into());
     let mut rng = StdRng::seed_from_u64(d.u("seed", 1) as u64);
@@ -105,9 +110,12 @@ fn dry_caps(a: &Args) -> (usize, usize, usize) {
     let mut m = MkseLog::setup(cfg, &mm_build, &all_kw, &wl.lens, wl.default_len, &mut rng);
     let opts = ReplayOpts::from_args(&d);
     let mut st = ReplayState::after_setup(&wl, &mm_build);
-    let (mut seen, mut max_kills, mut batches) = (m.freed_superseded, 0usize, 0usize);
+    let (mut seen, mut max_kills, mut batches, mut max_live) = (m.freed_superseded, 0usize, 0usize, 0usize);
     replay(&mut m, &wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, _| {
         if let Event::Action { act, .. } = ev {
+            if act.doc_compactions > 0 {
+                max_live = max_live.max(m.doc_rows_in_use().len());
+            }
             let k = (m.freed_superseded - seen) as usize;
             seen = m.freed_superseded;
             if !act.batches.is_empty() {
@@ -116,7 +124,7 @@ fn dry_caps(a: &Args) -> (usize, usize, usize) {
             }
         }
     });
-    (m.max_batch_ops, max_kills, batches)
+    (m.max_batch_ops, max_kills, batches, max_live)
 }
 
 pub fn run(argv: &[String]) {
@@ -129,9 +137,23 @@ pub fn run(argv: &[String]) {
     // dry run with 10% headroom, unless given (--k N, --kill-slots N|all)
     let batched = a.s("policy", "batched") == "batched" && !a.b("stateless");
     let mut kill_slots = usize::MAX;
-    if batched && (!a.b("k") || !a.b("kill-slots")) {
+    // the DocMap right after a repack: the owner rewrites it with exactly
+    // doc_pad rows (live chunks at random positions, dummies pad), so a repack
+    // reveals only the public schedule (--doc-pad N|auto|none; auto: the dry
+    // run's peak live rows at a repack plus 10%)
+    let doc_dynamic = a.u("doc-dynamic", 1) == 1;
+    let pad_auto = doc_dynamic && a.s("doc-pad", "auto") == "auto";
+    let mut doc_pad = match a.s("doc-pad", "auto").as_str() {
+        "auto" | "none" => 0,
+        x => x.parse().expect("--doc-pad N|auto|none"),
+    };
+    if batched && (!a.b("k") || !a.b("kill-slots") || pad_auto) {
         let t = Instant::now();
-        let (max_ops, max_kills, nb) = dry_caps(&a);
+        let (max_ops, max_kills, nb, max_live) = dry_caps(&a);
+        if pad_auto && max_live > 0 {
+            doc_pad = (1.1 * max_live as f64).ceil() as usize + 64;
+            println!("[{label}] dry run: at most {max_live} live DocMap rows at a repack -> a repack writes {doc_pad} rows");
+        }
         let k = (1.1 * max_ops as f64).ceil() as usize + 2;
         let ks = (1.1 * max_kills as f64).ceil() as usize + 1;
         println!(
@@ -207,22 +229,21 @@ pub fn run(argv: &[String]) {
     let real_reads = a.u("reads", 1) == 1;
     let t = Instant::now();
     let mut vdb = Db::new(cfg.val.mu, cfg.val_row_bytes());
-    let mut ddb = Db::new(m.doc_mu(), cfg.doc_row_cipher_bytes());
-    let mut bc: Option<BatchCode> = None;
+    let mut docs: Option<DocStore> = None;
     let doc_buckets = a.u("doc-buckets", 512);
     if real_reads {
         for p in 0..cfg.val.mu {
             vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
         }
-        for r in 0..m.doc_mu() {
-            ddb.set(r, &m.doc_row_cipher(r, &mut erng));
-        }
-        bc = Some(BatchCode::new(&ddb, doc_buckets, a.u("doc-w", 3)));
+        let mut d = DocStore::new(&m, cfg.doc_row_cipher_bytes(), doc_buckets, a.u("doc-w", 3), doc_dynamic, &mut erng);
+        d.pad = doc_pad;
         println!(
-            "[{label}] read databases: ValMap {:.2} GB, DocMap {:.2} GB, DocMap batch code ({} buckets, w = {}) {:.2} GB; built in {:.1}s",
-            vdb.bytes() as f64 / 1e9, ddb.bytes() as f64 / 1e9, doc_buckets, a.u("doc-w", 3),
-            bc.as_ref().unwrap().bytes() as f64 / 1e9, t.elapsed().as_secs_f64()
+            "[{label}] read databases: ValMap {:.2} GB; DocMap {} rows, {:.2} GB ({}; MkseLog reserves {} rows), batch code ({} buckets, w = {}) {:.2} GB; built in {:.1}s",
+            vdb.bytes() as f64 / 1e9, d.db.rows, d.db.bytes() as f64 / 1e9,
+            if doc_dynamic { "the rows written so far, growing" } else { "every reserved row" }, m.doc_mu(), doc_buckets, a.u("doc-w", 3),
+            d.bc.bytes() as f64 / 1e9, t.elapsed().as_secs_f64()
         );
+        docs = Some(d);
     }
     let prg = dpf::Prg::new();
     let max_docs = a.u("max-docs-fetched", 100);
@@ -231,7 +252,7 @@ pub fn run(argv: &[String]) {
     let mut wb = csv(&format!("{pre}_ops.csv"), "op,appends,real,rounds,bytes,mpc_ms,kill_dpf_ms,owner_bytes,refreshes,refresh_ms,record_bytes,shuffle_ctl_bytes,merge");
     let mut wq = csv(
         &format!("{pre}_search.csv"),
-        "appends,keyword,volume,chunks,val_keys,val_server_ms,val_up,val_down,stash_ring_down,docs,doc_rows,doc_bc_server_ms,doc_bc_rounds,doc_bc_up,doc_bc_down,doc_multi_server_ms,doc_multi_up,doc_multi_down",
+        "appends,keyword,volume,chunks,val_keys,val_server_ms,val_up,val_down,stash_ring_down,docs,doc_rows,doc_bc_server_ms,doc_bc_rounds,doc_bc_up,doc_bc_down,doc_multi_server_ms,doc_multi_up,doc_multi_down,doc_db_rows,doc_live_rows",
     );
     let mut acc = Acc {
         ops_run: 0,
@@ -247,7 +268,9 @@ pub fn run(argv: &[String]) {
     let mut searches = 0usize;
     let mut multi_n = 0usize;
     let mut doc_rows_read = 0usize;
+    let (mut doc_db_rows_sum, mut doc_live_rows_sum) = (0usize, 0usize);
     let mut srng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0x5ea);
+    let mut kwrng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0x6b77);
 
     let opts = ReplayOpts::from_args(&a);
     // ValMap deletions come only from superseded chunks (user deletions append tombstones)
@@ -273,21 +296,19 @@ pub fn run(argv: &[String]) {
                         vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
                     }
                 }
-                for &r in &act.doc_rows_written {
-                    let v = m.doc_row_cipher(r, &mut erng);
-                    ddb.set(r, &v);
-                    bc.as_mut().unwrap().set(r, &v);
+                let d = docs.as_mut().unwrap();
+                if act.doc_compactions > 0 {
+                    // MkseLog repacked: rebuild from the live rows
+                    d.compact(&*m, &mut erng);
+                } else {
+                    for &r in &act.doc_rows_written {
+                        let v = m.doc_row_cipher(r, &mut erng);
+                        d.write(r as u32, &v);
+                    }
                 }
                 if !act.rebuilds.is_empty() {
                     for p in 0..m.val.prm.mu {
                         vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
-                    }
-                }
-                if act.doc_compactions > 0 {
-                    for r in 0..m.doc_mu() {
-                        let v = m.doc_row_cipher(r, &mut erng);
-                        ddb.set(r, &v);
-                        bc.as_mut().unwrap().set(r, &v);
                     }
                 }
             }
@@ -299,7 +320,9 @@ pub fn run(argv: &[String]) {
                 return;
             }
             for si in 0..search_sample {
-                let w = &all_kw[srng.gen_range(0..all_kw.len())];
+                // keywords from their own stream, so that runs with different
+                // read layouts search the same keywords
+                let w = &all_kw[kwrng.gen_range(0..all_kw.len())];
                 let sr = m.search(w);
                 let vq: Vec<usize> = sr.val_queries.iter().copied().take(max_vq).collect();
                 let (rows, vc) = read_multi(&prg, &vdb, &vq, &mut srng);
@@ -309,16 +332,25 @@ pub fn run(argv: &[String]) {
                 let nd = sr.doc_queries_per_doc.iter().take(max_docs).sum::<usize>();
                 let dq: Vec<usize> = sr.doc_queries.iter().copied().take(nd).collect();
                 let (mut bcc, mut mc) = (ReadCost::default(), ReadCost::default());
+                let d = docs.as_ref().unwrap();
+                let di: Vec<usize> = dq.iter().map(|&r| d.index(r)).collect();
+                let live = m.doc_rows_in_use().len();
+                doc_db_rows_sum += d.db.rows;
+                doc_live_rows_sum += live;
                 if !dq.is_empty() {
-                    let (rows, c) = bc.as_ref().unwrap().read(&prg, &dq, &mut srng);
-                    for (k, &r) in dq.iter().enumerate() {
-                        assert_eq!(&rows[k][..], ddb.row(r), "DocMap batch-code read is wrong");
+                    let (rows, c) = d.bc.read(&prg, &di, &mut srng);
+                    for (k, &i) in di.iter().enumerate() {
+                        assert_eq!(&rows[k][..], d.db.row(i), "DocMap batch-code read is wrong");
+                        // the (document, chunk) MkseLog has at that row, embedded after the nonce
+                        let want = m.doc_row_cipher(dq[k], &mut StdRng::seed_from_u64(0));
+                        let tag = mkse::uokvs::NONCE..mkse::uokvs::NONCE + 6;
+                        assert_eq!(&rows[k][tag.clone()], &want[tag], "DocMap row does not hold the chunk MkseLog placed there");
                     }
                     bcc = c;
                     if si < doc_multi {
-                        let (rows, c) = read_multi(&prg, &ddb, &dq, &mut srng);
-                        for (k, &r) in dq.iter().enumerate() {
-                            assert_eq!(&rows[k][..], ddb.row(r), "DocMap DPF read is wrong");
+                        let (rows, c) = read_multi(&prg, &d.db, &di, &mut srng);
+                        for (k, &i) in di.iter().enumerate() {
+                            assert_eq!(&rows[k][..], d.db.row(i), "DocMap DPF read is wrong");
                         }
                         mc = c;
                         multi_n += 1;
@@ -327,10 +359,10 @@ pub fn run(argv: &[String]) {
                 let stash_ring = ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as u64;
                 writeln!(
                     wq,
-                    "{},{w},{},{},{},{:.2},{},{},{},{},{},{:.2},{},{},{},{:.2},{},{}",
+                    "{},{w},{},{},{},{:.2},{},{},{},{},{},{:.2},{},{},{},{:.2},{},{},{},{}",
                     m.total_appends, sr.volume, sr.chunks_queried, vq.len(), vc.server_s * 1e3, vc.up_bytes, vc.down_bytes, stash_ring,
                     sr.doc_queries_per_doc.len().min(max_docs), dq.len(), bcc.server_s * 1e3, bcc.rounds, bcc.up_bytes, bcc.down_bytes,
-                    mc.server_s * 1e3, mc.up_bytes, mc.down_bytes
+                    mc.server_s * 1e3, mc.up_bytes, mc.down_bytes, d.db.rows, live
                 )
                 .unwrap();
                 acc_read(&mut vread, &vc);
@@ -365,8 +397,11 @@ pub fn run(argv: &[String]) {
     let q = searches.max(1) as f64;
     let mq = multi_n.max(1) as f64;
     println!(
-        "[{label}] replay: {} appends in {:.1}s; {} batches, {} ValMap operations ({} real, {:.3} per append), {} rebuilds, {} DocMap rows written; MkseLog stash peak {}",
-        m.total_appends, replay_s, batches, val_ops, real_ops, ops_per_append, rebuilds, doc_rows_written, m.val.stash_peak
+        "[{label}] replay: {} appends in {:.1}s; {} batches, {} ValMap operations ({} real, {:.3} per append), {} rebuilds, {} DocMap rows written, {} DocMap repacks ({:.1} MB uploaded by the owner, {:.2} KB per append); MkseLog stash peak {}",
+        m.total_appends, replay_s, batches, val_ops, real_ops, ops_per_append, rebuilds, doc_rows_written,
+        docs.as_ref().map(|d| d.compactions).unwrap_or(0),
+        docs.as_ref().map(|d| (d.repack_rows * d.db.l) as f64 / 1e6).unwrap_or(0.0),
+        docs.as_ref().map(|d| (d.repack_rows * d.db.l) as f64 / 1e3 / appends).unwrap_or(0.0), m.val.stash_peak
     );
     let kills = m.freed_superseded - kills0;
     println!(
@@ -392,10 +427,11 @@ pub fn run(argv: &[String]) {
     if searches > 0 {
         println!(
             "[{label}] searches ({searches}, every answer checked): ValMap {:.1} keys, {:.1} ms per server, {:.1} KB up, {:.1} KB down + stash and ring {:.1} KB; \
-             DocMap (up to {max_docs} documents, {:.1} rows): batch code {:.1} ms per server, {:.2} rounds, {:.1} KB up, {:.1} KB down; one multi-key pass ({multi_n} searches) {:.1} ms per server, {:.1} KB down",
+             DocMap (up to {max_docs} documents, {:.1} rows; the DocMap held {:.0} rows on average, {:.0} of them live): batch code {:.1} ms per server, {:.2} rounds, {:.1} KB up, {:.1} KB down; one multi-key pass ({multi_n} searches) {:.1} ms per server, {:.1} KB down",
             vread.keys as f64 / q, vread.server_s / q * 1e3, vread.up_bytes as f64 / q / 1e3, vread.down_bytes as f64 / q / 1e3,
             ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as f64 / 1e3,
-            doc_rows_read as f64 / q, dread_bc.server_s / q * 1e3, dread_bc.rounds as f64 / q, dread_bc.up_bytes as f64 / q / 1e3,
+            doc_rows_read as f64 / q, doc_db_rows_sum as f64 / q, doc_live_rows_sum as f64 / q, dread_bc.server_s / q * 1e3,
+            dread_bc.rounds as f64 / q, dread_bc.up_bytes as f64 / q / 1e3,
             dread_bc.down_bytes as f64 / q / 1e3, dread_multi.server_s / mq * 1e3, dread_multi.down_bytes as f64 / mq / 1e3
         );
     }
@@ -423,6 +459,100 @@ pub fn run(argv: &[String]) {
         dread_bc.down_bytes as f64 / q / 1e3, dread_multi.server_s / mq * 1e3, dread_multi.down_bytes as f64 / mq / 1e3, sh.stash_overflow, sh.ring_overflow
     )
     .unwrap();
+}
+
+/// The DocMap as both servers hold it, with its batch code. Dynamic (the
+/// default): only the rows written so far, appended in write order (where a
+/// new row goes is public anyway); a MkseLog repack rebuilds it from the live
+/// rows, i.e. a compaction. Fixed: every row MkseLog reserves up front.
+struct DocStore {
+    dynamic: bool,
+    db: Db,
+    bc: BatchCode,
+    /// MkseLog row -> position in `db`
+    pos: HashMap<u32, usize>,
+    nb: usize,
+    w: usize,
+    compactions: usize,
+    /// rows the owner writes at a repack (0: only the live rows, which reveals their number)
+    pad: usize,
+    /// rows the owner has uploaded in repacks
+    repack_rows: usize,
+}
+
+impl DocStore {
+    fn new(m: &MkseLog, l: usize, nb: usize, w: usize, dynamic: bool, erng: &mut StdRng) -> DocStore {
+        let mut st = DocStore { dynamic, db: Db::new(0, l), bc: BatchCode::empty(nb, w, l), pos: HashMap::new(), nb, w, compactions: 0, pad: 0, repack_rows: 0 };
+        st.fill(m, erng);
+        st
+    }
+
+    fn fill(&mut self, m: &MkseLog, erng: &mut StdRng) {
+        let l = self.db.l;
+        self.db = Db::new(0, l);
+        self.bc = BatchCode::empty(self.nb, self.w, l);
+        self.pos.clear();
+        let rows: Vec<u32> = if self.dynamic { m.doc_rows_in_use() } else { (0..m.doc_mu() as u32).collect() };
+        for r in rows {
+            let v = m.doc_row_cipher(r as usize, erng);
+            let i = self.db.push(&v);
+            self.bc.push(&v);
+            self.pos.insert(r, i);
+        }
+    }
+
+    fn write(&mut self, r: u32, v: &[u8]) {
+        match self.pos.get(&r) {
+            Some(&i) => {
+                self.db.set(i, v);
+                self.bc.set(i, v);
+            }
+            None => {
+                let i = self.db.push(v);
+                self.bc.push(v);
+                self.pos.insert(r, i);
+            }
+        }
+    }
+
+    /// A repack: the owner re-encrypts every live chunk under a fresh nonce and
+    /// uploads them at uniformly random positions among `pad` rows (dummies are
+    /// random bytes), so the servers cannot tell which old rows survived.
+    fn compact(&mut self, m: &MkseLog, erng: &mut StdRng) {
+        self.compactions += 1;
+        self.fill(m, erng);
+        if self.dynamic && self.pad > 0 {
+            let live = self.db.rows;
+            assert!(live <= self.pad, "{live} live DocMap rows at a repack > doc-pad = {}; raise --doc-pad", self.pad);
+            let l = self.db.l;
+            let mut v = vec![0u8; l];
+            for _ in live..self.pad {
+                erng.fill(&mut v[..]);
+                self.db.push(&v);
+            }
+            // live rows at uniformly random positions: new position perm[i] for row i
+            let mut perm: Vec<usize> = (0..self.pad).collect();
+            perm.shuffle(erng);
+            let mut at = vec![0usize; self.pad];
+            for (i, &p) in perm.iter().enumerate() {
+                at[p] = i;
+            }
+            let old = std::mem::replace(&mut self.db, Db::new(0, l));
+            self.bc = BatchCode::empty(self.nb, self.w, l);
+            for &i in &at {
+                self.db.push(old.row(i));
+                self.bc.push(old.row(i));
+            }
+            for x in self.pos.values_mut() {
+                *x = perm[*x];
+            }
+        }
+        self.repack_rows += self.db.rows;
+    }
+
+    fn index(&self, r: usize) -> usize {
+        *self.pos.get(&(r as u32)).expect("DocMap row read before it was written")
+    }
 }
 
 fn acc_read(t: &mut ReadCost, c: &ReadCost) {

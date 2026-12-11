@@ -24,6 +24,13 @@ impl Db {
         r[..v.len()].copy_from_slice(v);
         r[v.len()..].iter_mut().for_each(|b| *b = 0);
     }
+    /// Append a row (the database grows as rows are written).
+    pub fn push(&mut self, v: &[u8]) -> usize {
+        self.data.extend(std::iter::repeat(0u8).take(self.l));
+        self.rows += 1;
+        self.set(self.rows - 1, v);
+        self.rows - 1
+    }
     pub fn row(&self, i: usize) -> &[u8] {
         &self.data[i * self.l..(i + 1) * self.l]
     }
@@ -105,35 +112,45 @@ fn h(x: u64) -> u64 {
 
 impl BatchCode {
     pub fn new(db: &Db, nb: usize, w: usize) -> BatchCode {
+        let mut bc = BatchCode::empty(nb, w, db.l);
+        for x in 0..db.rows {
+            bc.push(db.row(x));
+        }
+        bc
+    }
+
+    /// A batch code with no rows yet (rows of `l` bytes).
+    pub fn empty(nb: usize, w: usize, l: usize) -> BatchCode {
         assert!(nb >= w);
-        let mut members = vec![Vec::new(); nb];
-        let mut slots = Vec::with_capacity(db.rows);
-        for x in 0..db.rows {
-            let mut bs: Vec<usize> = Vec::with_capacity(w);
-            let mut i = 0u64;
-            while bs.len() < w {
-                let b = (h((x as u64) << 8 | i) % nb as u64) as usize;
-                if !bs.contains(&b) {
-                    bs.push(b);
-                }
-                i += 1;
+        BatchCode { w, nb, members: vec![Vec::new(); nb], slots: Vec::new(), data: (0..nb).map(|_| Db::new(0, l)).collect() }
+    }
+
+    /// Append the next row (row number = rows so far) to its w buckets.
+    pub fn push(&mut self, v: &[u8]) -> usize {
+        let x = self.slots.len();
+        let mut bs: Vec<usize> = Vec::with_capacity(self.w);
+        let mut i = 0u64;
+        while bs.len() < self.w {
+            let b = (h((x as u64) << 8 | i) % self.nb as u64) as usize;
+            if !bs.contains(&b) {
+                bs.push(b);
             }
-            let sl: Vec<(usize, usize)> = bs
-                .iter()
-                .map(|&b| {
-                    members[b].push(x);
-                    (b, members[b].len() - 1)
-                })
-                .collect();
-            slots.push(sl);
+            i += 1;
         }
-        let mut data: Vec<Db> = members.iter().map(|m| Db::new(m.len().max(1), db.l)).collect();
-        for x in 0..db.rows {
-            for &(b, p) in &slots[x] {
-                data[b].set(p, db.row(x));
-            }
-        }
-        BatchCode { w, nb, members, slots, data }
+        let sl: Vec<(usize, usize)> = bs
+            .iter()
+            .map(|&b| {
+                self.members[b].push(x);
+                let p = self.data[b].push(v);
+                (b, p)
+            })
+            .collect();
+        self.slots.push(sl);
+        x
+    }
+
+    pub fn rows(&self) -> usize {
+        self.slots.len()
     }
 
     pub fn set(&mut self, x: usize, v: &[u8]) {
@@ -185,6 +202,9 @@ impl BatchCode {
             let (mut t0, mut t1) = (0.0, 0.0);
             for b in 0..self.nb {
                 let d = &self.data[b];
+                if d.rows == 0 {
+                    continue; // an empty bucket (its size is public): nothing to query
+                }
                 let nbits = d.nbits();
                 let pos = match owner[b] {
                     Some(x) => self.slots[x].iter().find(|s| s.0 == b).unwrap().1,
@@ -237,6 +257,19 @@ mod tests {
             assert_eq!(&r[k][..], db.row(i));
         }
         assert_eq!(c.rows_scanned, 3000 * c.rounds);
+        // growing: rows appended after construction are readable
+        let mut g = BatchCode::empty(40, 3, 40);
+        let mut gd = Db::new(0, 40);
+        for i in 0..300 {
+            let v: Vec<u8> = (0..40).map(|k| (i * 7 + k) as u8).collect();
+            assert_eq!(g.push(&v), i);
+            assert_eq!(gd.push(&v), i);
+        }
+        let want: Vec<usize> = (0..20).map(|_| rng.gen_range(0..300)).collect();
+        let (r, _) = g.read(&prg, &want, &mut rng);
+        for (k, &i) in want.iter().enumerate() {
+            assert_eq!(&r[k][..], gd.row(i));
+        }
         let v = vec![7u8; 40];
         db.set(5, &v);
         bc.set(5, &v);
