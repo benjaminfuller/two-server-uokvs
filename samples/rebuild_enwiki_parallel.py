@@ -38,10 +38,31 @@ def assemble(paths, sample):
     return body
 
 
+def prepare_tokenizer(scratch):
+    """Reuse a complete trusted installation or fetch a fresh private copy."""
+    import nltk
+
+    resources = ("tokenizers/punkt", "tokenizers/punkt_tab", "corpora/stopwords", "corpora/words")
+    try:
+        for resource in resources:
+            nltk.data.find(resource)
+    except (LookupError, PermissionError):
+        # A shared account cache may contain files NLTK refuses to trust.
+        # Never chmod those files or treat them as a download cache.
+        private = tempfile.mkdtemp(prefix="nltk-", dir=scratch)
+        os.environ["NLTK_DATA"] = private  # also used by spawned workers
+        nltk.data.path[:] = [private]
+        print("Downloading fresh NLTK resources into the private build directory", flush=True)
+        for resource in resources:
+            package = resource.split("/")[-1]
+            nltk.download(package, download_dir=private, quiet=True, raise_on_error=True)
+            nltk.data.find(resource)
+    import wiki_trace  # noqa: F401  -- initialize before starting converter workers
+
+
 def rebuild(manifest, target, source, jobs):
-    # Initialize NLTK resources once before the converter workers start.
-    import wiki_trace  # noqa: F401
     with tempfile.TemporaryDirectory(prefix=".enwiki-build-", dir=target.parent) as scratch:
+        prepare_tokenizer(scratch)
         tasks = []
         for i, shard in enumerate(manifest["sources"]):
             name = f'{manifest["snapshot"]}-p{shard["first"]}p{shard["last"]}.xml.bz2'
@@ -60,6 +81,9 @@ def rebuild(manifest, target, source, jobs):
 
 
 def main():
+    # This helper runs in its own process. Its files must stay private even
+    # on benchmark hosts where the login shell uses a group-writable umask.
+    os.umask(0o077)
     manifest = json.loads((HERE / "enwiki-parallel.json").read_text())
     date = manifest["snapshot"].removeprefix("enwiki-")
     local = os.getenv("ENWIKI_DUMP_DIR")

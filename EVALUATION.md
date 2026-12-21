@@ -28,8 +28,10 @@ sample sizes before starting the timed run. This mode requires Python
 
 The generator uses the current Python interpreter or `PYTHON` if set.
 If NLTK or tqdm is missing it sets up `traces/.enwiki-venv` and installs
-the sibling data requirements. NLTK downloads missing tokenizer resources
-on first use. To use existing XML files, set `ENWIKI_DUMP_DIR` to their
+the sibling data requirements. If NLTK cannot find or trust the installed
+resources, the generator downloads fresh copies into its private temporary
+directory. It leaves the account's NLTK cache and permissions unchanged.
+To use existing XML files, set `ENWIKI_DUMP_DIR` to their
 directory. `ENWIKI_JOBS` sets the number of concurrent conversions
 (two with downloads, five with local files). Once the trace exists the
 runner verifies it with the standard library and skips data downloads.
