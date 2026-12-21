@@ -348,9 +348,9 @@ impl RefTable {
         }
     }
 
-    fn stash_put(&mut self, t: &PItem) {
+    fn stash_put(&mut self, t: &mut PItem) {
         match self.stash.iter().position(|z| !z.real) {
-            Some(i) => self.stash[i] = t.clone(),
+            Some(i) => std::mem::swap(&mut self.stash[i], t),
             None => self.stash_overflow += 1,
         }
     }
@@ -369,24 +369,24 @@ impl RefTable {
         }
         let ring = std::mem::take(&mut self.ring);
         let base = sg + ring.len();
+        let mut t = PItem::dummy(self.cfg.s, 0);
         for (k, mut e) in ring.into_iter().enumerate() {
             e.src = sg + k;
             if e.real {
-                self.stash_put(&e);
+                self.stash_put(&mut e);
             }
+            // Keep one unused source for the first vacated stash slot.
+            t.src = e.src;
         }
         let mut out = MergeOut::default();
-        let mut t = PItem::dummy(self.cfg.s, 0);
         for k in 0..self.cfg.merge_steps() {
             if t.real && (!t.used & smask) == 0 {
-                let x = t.clone();
-                self.stash_put(&x);
+                self.stash_put(&mut t);
                 t.real = false;
             }
             if !t.real {
                 if let Some(i) = c.stash_order[k].iter().copied().find(|&i| self.stash[i].real && (!self.stash[i].used & smask) != 0) {
-                    t = self.stash[i].clone();
-                    self.stash[i].real = false;
+                    std::mem::swap(&mut t, &mut self.stash[i]);
                 }
             }
             let p = if t.real {
@@ -401,7 +401,7 @@ impl RefTable {
             self.visit_place(&mut t, p, &mut out.dset, base);
         }
         if t.real {
-            self.stash_put(&t);
+            self.stash_put(&mut t);
         }
         out.dest_src = self.stash.iter().map(|e| e.src).chain(out.dset.iter().map(|&p| self.bk[p].src)).collect();
         out
@@ -650,13 +650,11 @@ impl SharedTable {
         let beta: Vec<u64> = if kill.is_some() { (1..=t as u64).map(|k| fp::pow(h, k)).collect() } else { vec![0; t] };
         let td = Instant::now();
         // each party adds its DPF outputs into its own shares of field j
-        for j in 0..s {
-            let (k0, k1) = dpf::keygen_fp(&self.prg, alphas[j], &beta, nbits, krng);
-            cost.owner_bytes += 2 * (16 + 1 + 18 * nbits as u64 + 8 * t as u64);
-            let fld = j * mu * t..(j + 1) * mu * t;
-            dpf::eval_fp_add(&self.prg, &k0, &mut self.marks[0][fld.clone()], mu);
-            dpf::eval_fp_add(&self.prg, &k1, &mut self.marks[1][fld], mu);
-        }
+        let keys: Vec<_> = (0..s)
+            .map(|j| dpf::keygen_fp(&self.prg, alphas[j], &beta, nbits, krng))
+            .collect();
+        cost.owner_bytes += 2 * s as u64 * (16 + 1 + 18 * nbits as u64 + 8 * t as u64);
+        crate::marks::apply(&self.prg, &keys, &mut self.marks, mu, t);
         cost.dpf_s += td.elapsed().as_secs_f64();
         let hs = self.m.share_a(h);
         cost.owner_bytes += 16;
@@ -717,7 +715,7 @@ impl SharedTable {
     }
 
     /// If ev: put the token into the first free stash slot (ovf if none).
-    fn stash_put(&mut self, ev: B, tk: &SItem, ovf: &mut B) {
+    fn stash_put(&mut self, ev: B, tk: &mut SItem, ovf: &mut B) {
         let sg = self.cfg.sigma;
         let mut word = B::public(0);
         for (i, z) in self.stash.iter().enumerate() {
@@ -727,9 +725,17 @@ impl SharedTable {
         let sel: Vec<B> = (0..sg).map(|i| first[0].bit(i as u32)).collect();
         let es = vec![ev; sg];
         let wr = self.m.and(&sel, &es);
-        let xs: Vec<&SItem> = vec![tk; sg];
+        let xs: Vec<&SItem> = vec![&*tk; sg];
         let ys: Vec<&SItem> = self.stash.iter().collect();
-        self.stash = mux_items(&mut self.m, &wr, &xs, &ys);
+        let next = mux_items(&mut self.m, &wr, &xs, &ys);
+        // At most one slot changes. XORing the old and new sources into
+        // the token returns the displaced dummy without opening a slot.
+        for (old, new) in self.stash.iter().zip(&next) {
+            for (i, src) in tk.src.iter_mut().enumerate() {
+                *src = src.xor(old.src[i]).xor(new.src[i]);
+            }
+        }
+        self.stash = next;
         let o = self.m.and(&[ev], &[any[0].xor_c(1)]);
         *ovf = self.m.or(&[*ovf], &o)[0];
     }
@@ -887,22 +893,22 @@ impl SharedTable {
         let ring = std::mem::take(&mut self.ring);
         let base = sg + ring.len();
         let mut ovf = B::public(0);
+        let mut tk = SItem::share(&mut self.m, &PItem::dummy(s, 0), w);
         for (k, mut e) in ring.into_iter().enumerate() {
             e.set_src(sg + k);
             let ev = e.real;
-            self.stash_put(ev, &e, &mut ovf);
+            self.stash_put(ev, &mut e, &mut ovf);
+            tk.src = e.src;
         }
         let mut out = MergeOut::default();
         let mut first_seen: HashMap<usize, usize> = HashMap::new();
-        let mut tk = SItem::share(&mut self.m, &PItem::dummy(s, 0), w);
         for k in 0..cf.merge_steps() {
             let order = &c.step_order[k];
             let free = tk.used.not().and_c(smask).permute_bits(order);
             let (fsel, anyf) = self.m.first_set(&[free], s as u32);
             let e_tok = fsel[0].unpermute_bits(order);
             let ev = self.m.and(&[tk.real], &[anyf[0].xor_c(1)])[0];
-            let tcopy = tk.clone();
-            self.stash_put(ev, &tcopy, &mut ovf);
+            self.stash_put(ev, &mut tk, &mut ovf);
             tk.real = tk.real.xor(ev);
             // the first movable stash item in this step's order
             let frees: Vec<B> = self.stash.iter().map(|e| e.used.not().and_c(smask)).collect();
@@ -923,12 +929,16 @@ impl SharedTable {
             let (fxs, _) = self.m.first_set(&[fx], s as u32);
             let ex = fxs[0].unpermute_bits(order);
             let want = self.m.and(&[tk.real.xor_c(1)], &[x.real])[0];
+            let spare = tk.src.clone();
             tk = mux_items(&mut self.m, &[want], &[&x], &[&tk]).remove(0);
             let e = self.m.mux_b(&[want], &[ex], &[e_tok])[0];
             let wants = vec![want; sg];
             let rm = self.m.and(&sel, &wants);
             for (z, r) in self.stash.iter_mut().zip(rm) {
                 z.real = z.real.xor(r);
+                // Move the unused source into the vacated slot. Merely
+                // clearing its live bit would route one ciphertext twice.
+                z.src = self.m.mux_b(&vec![r; w], &spare, &z.src);
             }
             // position
             let ebits: Vec<B> = (0..s).map(|j| e.bit(j as u32)).collect();
@@ -947,8 +957,7 @@ impl SharedTable {
             self.visit_place(&mut tk, p, dp, &mut first_seen, &mut out.dset, base);
         }
         let ev = tk.real;
-        let tcopy = tk.clone();
-        self.stash_put(ev, &tcopy, &mut ovf);
+        self.stash_put(ev, &mut tk, &mut ovf);
         let (o, _) = self.m.open_b(&[ovf]);
         if o[0] & 1 == 1 {
             self.stash_overflow += 1;

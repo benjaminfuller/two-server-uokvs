@@ -258,6 +258,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bicycl-rs"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27fee9566fd841a96daa3811671bbb57c9173f97cd740004e9aafc800f5e31f0"
+dependencies = [
+ "bicycl-rs-sys",
+ "thiserror",
+]
+
+[[package]]
+name = "bicycl-rs-sys"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "862fecc4dcad7166e648bfcded91a9f55db5713233c2b2abbdc9ba1d744c3ae9"
+dependencies = [
+ "cmake",
+]
+
+[[package]]
 name = "bincode"
 version = "1.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -402,6 +421,15 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
  "inout",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -1230,10 +1258,14 @@ dependencies = [
 name = "mkse2"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bench",
+ "bicycl-rs",
+ "blake3",
  "curve25519-dalek",
  "mkse",
  "rand 0.8.8",
+ "rayon",
 ]
 
 [[package]]

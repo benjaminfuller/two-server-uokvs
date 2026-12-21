@@ -100,18 +100,24 @@ fn csv(path: &str, header: &str) -> BufWriter<File> {
 /// of the same replay (batches have their own randomness, so the trajectory
 /// is the same): (max real ops in a batch, max superseded chunks in a batch,
 /// batches, max live DocMap rows right after a repack)
-fn dry_caps(a: &Args) -> (usize, usize, usize, usize) {
+fn dry_caps(a: &Args, history: Option<&mkse::workload::Workload>) -> (usize, usize, usize, usize) {
     let mut d = Args(a.0.clone());
     d.0.insert("k".into(), "measure".into());
     let mut rng = StdRng::seed_from_u64(d.u("seed", 1) as u64);
-    let wl = workload(&d, &mut rng);
-    let cfg = log_cfg(&d, &wl);
-    let (mm_build, all_kw) = setup_multimap(&wl);
+    let loaded;
+    let wl = if let Some(wl) = history {
+        wl
+    } else {
+        loaded = workload(&d, &mut rng);
+        &loaded
+    };
+    let cfg = log_cfg(&d, wl);
+    let (mm_build, all_kw) = setup_multimap(wl);
     let mut m = MkseLog::setup(cfg, &mm_build, &all_kw, &wl.lens, wl.default_len, &mut rng);
     let opts = ReplayOpts::from_args(&d);
-    let mut st = ReplayState::after_setup(&wl, &mm_build);
+    let mut st = ReplayState::after_setup(wl, &mm_build);
     let (mut seen, mut max_kills, mut batches, mut max_live) = (m.freed_superseded, 0usize, 0usize, 0usize);
-    replay(&mut m, &wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, _| {
+    replay(&mut m, wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, _| {
         if let Event::Action { act, .. } = ev {
             if act.doc_compactions > 0 {
                 max_live = max_live.max(m.doc_rows_in_use().len());
@@ -133,6 +139,10 @@ pub fn run(argv: &[String]) {
         a.0.entry(k.to_string()).or_insert(v.to_string());
     }
     let label = a.s("label", "mkse2");
+    // The streaming prepass collects only sizing information and the
+    // dictionary. Reuse it in both replays of the same English history.
+    let mut rng = StdRng::seed_from_u64(a.u("seed", 1) as u64);
+    let history = (a.b("stream-trace") && a.b("trace")).then(|| workload(&a, &mut rng));
     // K (ValMap operations per batch) and the kill budget per batch: from a
     // dry run with 10% headroom, unless given (--k N, --kill-slots N|all)
     let batched = a.s("policy", "batched") == "batched" && !a.b("stateless");
@@ -149,7 +159,7 @@ pub fn run(argv: &[String]) {
     };
     if batched && (!a.b("k") || !a.b("kill-slots") || pad_auto) {
         let t = Instant::now();
-        let (max_ops, max_kills, nb, max_live) = dry_caps(&a);
+        let (max_ops, max_kills, nb, max_live) = dry_caps(&a, history.as_ref());
         if pad_auto && max_live > 0 {
             doc_pad = (1.1 * max_live as f64).ceil() as usize + 64;
             println!("[{label}] dry run: at most {max_live} live DocMap rows at a repack -> a repack writes {doc_pad} rows");
@@ -173,15 +183,14 @@ pub fn run(argv: &[String]) {
         };
     }
     let pre = a.s("out-prefix", "results/mkse2/run");
-    let mut rng = StdRng::seed_from_u64(a.u("seed", 1) as u64);
-    let wl = workload(&a, &mut rng);
+    let wl = history.unwrap_or_else(|| workload(&a, &mut rng));
     let cfg = log_cfg(&a, &wl);
     let (mm_build, all_kw) = setup_multimap(&wl);
     let t = Instant::now();
     let mut m = MkseLog::setup(cfg.clone(), &mm_build, &all_kw, &wl.lens, wl.default_len, &mut rng);
     println!(
         "[{label}] {} keywords, {} documents ({} at setup); ValMap mu={} (s={}, alpha={}, {:?}), load {:.3}; DocMap {} rows of {} B; MkseLog setup {:.1}s",
-        all_kw.len(), wl.docs.len(), wl.nb, cfg.val.mu, cfg.val.s, cfg.val.alpha, cfg.val.evict, m.val.load(), m.doc_mu(),
+        all_kw.len(), wl.trace.as_ref().map_or(wl.docs.len(), |tr| tr.max_len.len()), wl.nb, cfg.val.mu, cfg.val.s, cfg.val.alpha, cfg.val.evict, m.val.load(), m.doc_mu(),
         cfg.doc_row_cipher_bytes(), t.elapsed().as_secs_f64()
     );
 
@@ -218,7 +227,7 @@ pub fn run(argv: &[String]) {
     let l_rec = a.u("record-points", cfg.val_row_bytes().div_ceil(32));
     let mut recs = Records::new(l_rec, wc.sigma, a.u("seed", 1) as u64 ^ 0x7ec);
     recs.pad_ring(sh.ring.len());
-    let twopc_ops = a.u("twopc-ops", 256);
+    let twopc_ops = if a.s("twopc-ops", "") == "all" { usize::MAX } else { a.u("twopc-ops", 256) };
     println!(
         "[{label}] 2PC table {wc:?}: {} items, records of {} points ({} B); shared in {:.1}s; the first {} ValMap operations run in 2PC",
         target, l_rec, l_rec * 32, t.elapsed().as_secs_f64(), twopc_ops
@@ -228,7 +237,7 @@ pub fn run(argv: &[String]) {
     let mut erng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0xe4c);
     let real_reads = a.u("reads", 1) == 1;
     let t = Instant::now();
-    let mut vdb = Db::new(cfg.val.mu, cfg.val_row_bytes());
+    let mut vdb = Db::new(if real_reads { cfg.val.mu } else { 0 }, cfg.val_row_bytes());
     let mut docs: Option<DocStore> = None;
     let doc_buckets = a.u("doc-buckets", 512);
     if real_reads {
@@ -250,10 +259,11 @@ pub fn run(argv: &[String]) {
     let max_vq = a.u("max-val-queries", 1024);
 
     let mut wb = csv(&format!("{pre}_ops.csv"), "op,appends,real,rounds,bytes,mpc_ms,kill_dpf_ms,owner_bytes,refreshes,refresh_ms,record_bytes,shuffle_ctl_bytes,merge");
-    let mut wq = csv(
-        &format!("{pre}_search.csv"),
-        "appends,keyword,volume,chunks,val_keys,val_server_ms,val_up,val_down,stash_ring_down,docs,doc_rows,doc_bc_server_ms,doc_bc_rounds,doc_bc_up,doc_bc_down,doc_multi_server_ms,doc_multi_up,doc_multi_down,doc_db_rows,doc_live_rows",
-    );
+    let mut header = String::from("appends,keyword,volume,chunks,val_keys,val_server_ms,val_up,val_down,stash_ring_down,docs,doc_rows,doc_bc_server_ms,doc_bc_rounds,doc_bc_up,doc_bc_down,doc_multi_server_ms,doc_multi_up,doc_multi_down,doc_db_rows,doc_live_rows");
+    if a.b("waves") {
+        header.push_str(",waves_buffer_down_model,waves_val_total_down_model");
+    }
+    let mut wq = csv(&format!("{pre}_search.csv"), &header);
     let mut acc = Acc {
         ops_run: 0,
         ops_charged: 0,
@@ -273,6 +283,10 @@ pub fn run(argv: &[String]) {
     let mut kwrng = StdRng::seed_from_u64(a.u("seed", 1) as u64 ^ 0x6b77);
 
     let opts = ReplayOpts::from_args(&a);
+    let mut waves = a.b("waves").then(|| {
+        assert!(cfg.reuse_freed && wc.s == crate::waves::S, "--waves needs reuse and eight candidates");
+        crate::waves::Replay::new(wc.mu, a.u("seed", 1) as u64 ^ 0x78f)
+    });
     // ValMap deletions come only from superseded chunks (user deletions append tombstones)
     let kills0 = m.freed_superseded;
     let mut kills_seen = m.freed_superseded;
@@ -284,6 +298,11 @@ pub fn run(argv: &[String]) {
     let t_replay = Instant::now();
     let replay_s = replay(&mut m, &wl, &all_kw, &opts, &mut st, &mut rng, |ev, m, _rng| match ev {
         Event::Action { act, .. } => {
+            if let Some(model) = &mut waves {
+                for b in &act.batches {
+                    model.observe(b);
+                }
+            }
             let kills = (m.freed_superseded - kills_seen) as usize;
             kills_seen = m.freed_superseded;
             on_action(
@@ -357,7 +376,7 @@ pub fn run(argv: &[String]) {
                     }
                 }
                 let stash_ring = ((wc.sigma + wc.r * wc.ring_b) * l_rec * 32) as u64;
-                writeln!(
+                write!(
                     wq,
                     "{},{w},{},{},{},{:.2},{},{},{},{},{},{:.2},{},{},{},{:.2},{},{},{},{}",
                     m.total_appends, sr.volume, sr.chunks_queried, vq.len(), vc.server_s * 1e3, vc.up_bytes, vc.down_bytes, stash_ring,
@@ -365,6 +384,11 @@ pub fn run(argv: &[String]) {
                     mc.server_s * 1e3, mc.up_bytes, mc.down_bytes, d.db.rows, live
                 )
                 .unwrap();
+                if waves.is_some() {
+                    let buffer = (crate::waves::Q * l_rec * 32) as u64;
+                    write!(wq, ",{buffer},{}", buffer + vc.down_bytes).unwrap();
+                }
+                writeln!(wq).unwrap();
                 acc_read(&mut vread, &vc);
                 acc_read(&mut dread_bc, &bcc);
                 acc_read(&mut dread_multi, &mc);
@@ -379,6 +403,9 @@ pub fn run(argv: &[String]) {
     wq.flush().unwrap();
 
     // ---------------------------------------------------------------- summary
+    if let Some(model) = &waves {
+        model.report(&label, l_rec * 32);
+    }
     let appends = m.total_appends.max(1) as f64;
     let n = acc.ops_run.max(1) as f64;
     let mm = acc.merges.max(1) as f64;

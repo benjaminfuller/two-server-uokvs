@@ -1,0 +1,625 @@
+//! Executed ValMap comparison. Unlike the inexpensive placement sweep,
+//! every measured write reaches the serialized database used for searches.
+mod drivers;
+mod field;
+mod gc;
+mod hybrid;
+#[cfg(feature = "class-group")]
+mod kem;
+mod records;
+mod wave;
+
+use crate::{
+    walk::OpIn,
+    waves::{K, S},
+};
+use mkse::{
+    mkse_log::{MkseLog, ValWrite},
+    uokvs::{self, Discipline, Evict, Key, OwnerKeys, Params, Table},
+    workload::{Args, Event, ReplayOpts, ReplayState, log_cfg, replay, setup_multimap, workload},
+};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::index};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    time::Instant,
+};
+
+#[derive(Clone)]
+struct Value {
+    key: Key,
+    lk: [u8; 32],
+    dk: [u8; 32],
+    data: Vec<u8>,
+    pos: Vec<u64>,
+    tag: u64,
+}
+impl Value {
+    fn item(&self) -> (Vec<u64>, u64) {
+        (self.pos.clone(), self.tag)
+    }
+}
+
+struct Batch {
+    ops: Vec<OpIn>,
+    values: Vec<Option<Value>>,
+    queries: Vec<Value>,
+    live: usize,
+}
+
+#[derive(Clone)]
+struct Config {
+    mu: usize,
+    bytes: usize,
+    seed: u64,
+    full: bool,
+    pir: String,
+    t: usize,
+    one_s: usize,
+    schedule: wave::Schedule,
+}
+
+impl Config {
+    fn layout(&self) -> (Table, OwnerKeys) {
+        let mut rng = StdRng::seed_from_u64(self.seed ^ 5);
+        let owner = OwnerKeys::random(&mut rng);
+        let table = Table::new(
+            Params {
+                mu: self.mu,
+                p: 1,
+                s: self.one_s,
+                alpha: 20,
+                sigma: 16,
+                evict: Evict::Bfs,
+                disc: Discipline::Paper,
+                bfs_max_branch: 2,
+                bfs_max_depth: 64,
+                val_len: self.bytes,
+            },
+            &mut rng,
+        );
+        (table, owner)
+    }
+}
+
+type Writes = Vec<Option<ValWrite>>;
+// Hold at most one epoch of sampled writes. A public rebuild changes
+// version keys even when the surviving payloads are identical.
+fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec<Writes>)) {
+    let mut d = Args(a.0.clone());
+    let fraction = a.f("build-frac", 0.8);
+    assert!(
+        (0.0..1.0).contains(&fraction),
+        "expected --build-frac in [0,1)"
+    );
+    d.0.insert("build-frac".into(), fraction.to_string());
+    if a.u("max-events", 0) == 0 {
+        d.0.insert("stream-trace".into(), "true".into());
+    }
+    for (k, v) in [
+        ("k", K),
+        ("b", a.u("b", 20)),
+        ("theta", a.u("theta", 1)),
+        (
+            "bucket-bytes",
+            cfg.bytes + uokvs::NONCE + uokvs::META + uokvs::CHECK,
+        ),
+        ("max-events", a.u("max-events", 0)),
+        ("max-appends", a.u("b", 20) * n),
+    ] {
+        d.0.insert(k.into(), v.to_string());
+    }
+    let mut rng = StdRng::seed_from_u64(cfg.seed);
+    let wl = workload(&d, &mut rng);
+    let params = log_cfg(&d, &wl);
+    let (mm, kw) = setup_multimap(&wl);
+    let mut m = MkseLog::setup(params, &mm, &kw, &wl.lens, wl.default_len, &mut rng);
+    let mut setup = m.committed_writes().into_iter().map(Some).collect();
+    m.capture_writes = true;
+    let mut state = ReplayState::after_setup(&wl, &mm);
+    let (mut epoch, mut count) = (0, 0);
+    let mut batches = vec![];
+    replay(
+        &mut m,
+        &wl,
+        &kw,
+        &ReplayOpts::from_args(&d),
+        &mut state,
+        &mut rng,
+        |e, _, _| {
+            if let Event::Action { act, .. } = e {
+                for batch in act.batches {
+                    if n > 0 && count == n {
+                        break;
+                    }
+                    if let Some(new_base) = batch.new_base {
+                        if !batches.is_empty() || epoch == 0 {
+                            emit(
+                                epoch,
+                                std::mem::take(&mut setup),
+                                std::mem::take(&mut batches),
+                            );
+                        }
+                        epoch = batch.val_epoch;
+                        setup = new_base.into_iter().map(Some).collect();
+                    }
+                    assert_eq!(batch.val_epoch, epoch);
+                    assert_eq!(batch.writes.len(), K);
+                    batches.push(batch.writes);
+                    count += 1;
+                }
+            }
+        },
+    );
+    assert!(!m.halted, "trace generation halted: {}", m.halt_reason);
+    assert!(
+        count > 0 && (n == 0 || count == n),
+        "insufficient complete trace batches. Increase --max-events or decrease --b"
+    );
+    emit(epoch, setup, batches);
+}
+
+fn synthetic(cfg: &Config, load: f64, n: usize) -> (Writes, Vec<Writes>) {
+    let count = (cfg.mu as f64 * load) as usize;
+    assert!(
+        (K..=cfg.mu).contains(&count),
+        "synthetic workload needs at least 31 live keys and load <= 1"
+    );
+    let mut rng = StdRng::seed_from_u64(cfg.seed);
+    let mut data = StdRng::seed_from_u64(cfg.seed ^ 532);
+    let key = |id: usize| Key::flat(&(id as u64).to_le_bytes());
+    let mut make = |old: Option<Key>, key: Key| {
+        let mut value = vec![0; cfg.bytes];
+        data.fill(value.as_mut_slice());
+        Some(ValWrite { old, key, value })
+    };
+    let mut live: Vec<_> = (1..=count).map(key).collect();
+    let setup = live.iter().map(|k| make(None, k.clone())).collect();
+    let batches = (0..n)
+        .map(|i| {
+            index::sample(&mut rng, count, K)
+                .into_iter()
+                .enumerate()
+                .map(|(j, slot)| {
+                    let k = key(count + i * K + j + 1);
+                    make(Some(std::mem::replace(&mut live[slot], k.clone())), k)
+                })
+                .collect()
+        })
+        .collect();
+    (setup, batches)
+}
+
+fn inputs(cfg: &mut Config, a: &Args, setup: Writes, raw: Vec<Writes>) -> (Vec<Value>, Vec<Batch>) {
+    if a.b("trace") && !a.b("mu") {
+        let live = setup.len()
+            + raw
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|w| w.old.is_none())
+                .count();
+        let load = a.f("load", 0.45);
+        assert!(load > 0.0 && load <= 1.0);
+        cfg.mu = ((live as f64 / load).ceil() as usize)
+            .max(64)
+            .next_power_of_two();
+    }
+    let (layout, owner) = cfg.layout();
+    let mut used = HashSet::new();
+    let mut build = |write: ValWrite| {
+        let old = write.old;
+        let (lk, dk) = uokvs::derive(&owner.cap(&write.key.label), write.key.idx);
+        let pos = (0..S).map(|j| layout.hpos(&lk, j as u8) as u64).collect();
+        let digest = blake3::keyed_hash(&dk, b"ValMap kill tag");
+        let tag =
+            u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) % (bench::fp::P - 1) + 1;
+        assert!(used.insert(tag), "reused key or tag collision");
+        assert!(write.value.len() <= cfg.bytes);
+        let new = Value {
+            key: write.key,
+            lk,
+            dk,
+            data: write.value,
+            pos,
+            tag,
+        };
+        (old, new)
+    };
+    let setup: Vec<_> = setup.into_iter().flatten().map(|w| build(w).1).collect();
+    let mut query_rng = StdRng::seed_from_u64(cfg.seed ^ 492);
+    let mut active = setup.clone();
+    let mut slots: HashMap<_, _> = active
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.key.clone(), i))
+        .collect();
+    let mut batches = vec![];
+    for writes in raw {
+        let mut ops = vec![];
+        let mut values = vec![];
+        for w in writes {
+            let (kill, new) = if let Some(write) = w {
+                let (old, v) = build(write);
+                let kill = old.map(|key| {
+                    let slot = slots.remove(&key).expect("missing previous version");
+                    let old = active.swap_remove(slot);
+                    if slot < active.len() {
+                        slots.insert(active[slot].key.clone(), slot);
+                    }
+                    old.item()
+                });
+                assert!(slots.insert(v.key.clone(), active.len()).is_none());
+                active.push(v.clone());
+                (kill, Some(v))
+            } else {
+                (None, None)
+            };
+            ops.push(OpIn {
+                kill,
+                insert: new.as_ref().map(Value::item),
+                no_kill_slot: false,
+            });
+            values.push(new);
+        }
+        let checks = a.u("checks", 1);
+        let all = &active;
+        let queries = if checks == 0 || checks >= all.len() {
+            all.clone()
+        } else {
+            // Include a just-written version even in a one-key sample.
+            let mut q = vec![
+                values
+                    .iter()
+                    .flatten()
+                    .find(|v| slots.contains_key(&v.key))
+                    .unwrap_or(&all[0])
+                    .clone(),
+            ];
+            for i in index::sample(&mut query_rng, all.len(), checks) {
+                if q.len() == checks {
+                    break;
+                }
+                if all[i].tag != q[0].tag {
+                    q.push(all[i].clone());
+                }
+            }
+            q
+        };
+        batches.push(Batch {
+            ops,
+            values,
+            queries,
+            live: active.len(),
+        });
+    }
+
+    (setup, batches)
+}
+
+#[derive(Default, Clone)]
+struct Metrics {
+    setup: f64,
+    write: f64,
+    read: f64,
+    server: f64,
+    refresh: f64,
+    dpf: f64,
+    owner: usize,
+    control: usize,
+    record: usize,
+    rounds: usize,
+    read_rounds: usize,
+    probes: usize,
+    merges: usize,
+    refreshes: usize,
+    checked: usize,
+    up: usize,
+    down: usize,
+    state: usize,
+    hint: usize,
+    row: usize,
+    aux: usize,
+    dealer: u64,
+    field_dealer: u64,
+    gates: u64,
+    inputs: u64,
+    triples: u64,
+    ands: u64,
+    dabits: u64,
+    edabits: u64,
+}
+
+pub fn run(args: &[String]) {
+    let a = Args::parse(args);
+    for k in a.0.keys() {
+        assert!(
+            matches!(
+                k.as_str(),
+                "variant"
+                    | "mu"
+                    | "load"
+                    | "bytes"
+                    | "batches"
+                    | "checks"
+                    | "seed"
+                    | "kem"
+                    | "pir"
+                    | "t"
+                    | "one-s"
+                    | "wave-rounds"
+                    | "record-threads"
+                    | "naive-batches"
+                    | "one-batches"
+                    | "matched-out"
+                    | "trace"
+                    | "build-frac"
+                    | "doc-spare"
+                    | "max-events"
+                    | "b"
+                    | "theta"
+                    | "out"
+            ),
+            "unknown evaluate argument --{k}"
+        );
+    }
+    let kem = a.s(
+        "kem",
+        if cfg!(feature = "class-group") {
+            "class-group"
+        } else {
+            "scalar"
+        },
+    );
+    assert!(matches!(kem.as_str(), "scalar" | "class-group"));
+    let cfg = Config {
+        mu: a.u("mu", 128),
+        bytes: a.u("bytes", 8157),
+        seed: a.u("seed", 1) as u64,
+        full: kem == "class-group",
+        pir: a.s("pir", "frodo"),
+        t: a.u("t", 8),
+        one_s: a.u("one-s", 4),
+        schedule: match a.0.get("wave-rounds").map(String::as_str) {
+            None => wave::Schedule::default(),
+            Some("10") => wave::Schedule::Garbled,
+            Some("14") => wave::Schedule::Hybrid,
+            Some("18") => wave::Schedule::Convert,
+            _ => panic!("--wave-rounds must be 10, 14 or 18"),
+        },
+    };
+    assert!(
+        cfg.mu.is_power_of_two()
+            && cfg.mu >= 2
+            && (1..=8).contains(&cfg.t)
+            && (1..=u16::MAX as usize).contains(&cfg.bytes)
+    );
+    assert!(!a.b("trace") || (cfg.bytes >= 40 && a.u("b", 20) > 0));
+    if a.b("doc-spare") {
+        let spare = a.f("doc-spare", 0.2);
+        assert!(
+            a.b("trace") && spare.is_finite() && spare >= 0.0,
+            "--doc-spare requires a trace and a nonnegative spare-row ratio"
+        );
+    }
+    assert!(matches!(cfg.pir.as_str(), "frodo" | "spiral") && (2..=S).contains(&cfg.one_s));
+    let variant = a.s("variant", "all");
+    assert!(matches!(
+        variant.as_str(),
+        "all" | "one-server" | "naive" | "waves"
+    ));
+    // The one-server PIR backend keeps its existing pool. Restrict the
+    // two-server pool to this evaluation, reusing it across rebuilds.
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = a.u(
+        "record-threads",
+        if cfg.full { available.min(96) } else { 1 },
+    );
+    assert!(threads > 0, "--record-threads must be positive");
+    let workers = (variant != "one-server").then(|| {
+        eprintln!("two-server record workers={threads} available={available}");
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|n| format!("record-{n}"))
+            .build()
+            .expect("create record workers")
+    });
+    if a.b("out") && a.b("trace") {
+        let source = std::fs::canonicalize(a.s("trace", "")).expect("trace path");
+        assert_ne!(
+            Some(source),
+            std::fs::canonicalize(a.s("out", "")).ok(),
+            "output would overwrite the trace"
+        );
+    }
+    let limit = |flag| match a.u(flag, 0) {
+        0 => usize::MAX,
+        cap => cap,
+    };
+    let caps = [limit("naive-batches"), limit("one-batches"), usize::MAX];
+    let common = caps[0].min(caps[1]);
+    let mut completed = 0usize;
+    let mut matched = if a.b("matched-out") {
+        assert_eq!(variant, "all", "matched output requires all variants");
+        let path = a.s("matched-out", "");
+        assert_ne!(path, a.s("out", ""), "use separate output paths");
+        Some(std::fs::File::create_new(path).expect("create fresh matched output"))
+    } else {
+        None
+    };
+    let mut out: Box<dyn Write> = if a.b("out") {
+        Box::new(std::fs::File::create(a.s("out", "")).unwrap())
+    } else {
+        Box::new(std::io::stdout())
+    };
+    let header = "variant,status,workload,seed,mu,initial,live,batches,slots,writes,kills,s,t,kem,pir,payload_bytes,row_bytes,aux_rows,setup_s,write_s,probes,merges,write_rounds,owner_bytes,control_bytes,record_bytes,refreshes,refresh_s,kill_dpf_s,gc_inputs,gc_ands,gc_dealer_bytes,fp_triples,and64_triples,dabits,edabits,client_state_bytes,hint_delta_bytes,checked,read_rounds,read_up_bytes,read_down_bytes,read_server_s,read_s,epoch,wave_rounds_per_batch,field_dealer_bytes,record_threads";
+    writeln!(out, "{header}").unwrap();
+    if let Some(file) = &mut matched {
+        writeln!(file, "{header}").unwrap();
+    }
+    let mut failed = false;
+    let mut verified = 0;
+    let mut evaluate = |epoch: u32, base: Writes, changes: Vec<Writes>| {
+        let mut cfg = cfg.clone();
+        cfg.seed ^= u64::from(epoch) << 32;
+        let (setup, batches) = inputs(&mut cfg, &a, base, changes);
+        // Size the table from the whole epoch, including any suffix skipped
+        // by the slower baselines. All variants reuse the same input objects.
+        let common_len = common.saturating_sub(completed).min(batches.len());
+        for (name, limit) in ["naive", "one-server", "waves"].into_iter().zip(caps) {
+            if completed >= limit || (variant != "all" && variant != name) {
+                continue;
+            }
+            let batches = &batches[..(limit - completed).min(batches.len())];
+            let mut m = Metrics::default();
+            eprintln!(
+                "evaluate epoch={epoch} variant={name} mu={} initial={} batches={}",
+                cfg.mu,
+                setup.len(),
+                batches.len()
+            );
+            let start = Instant::now();
+            let mut checkpoint = None;
+            let mut progress = |done: usize, current: &Metrics| {
+                if done > 0 && done == common_len {
+                    checkpoint = Some(current.clone());
+                }
+                if done > 0 && done % 100 == 0 {
+                    eprintln!(
+                        "progress variant={name} batches={done}/{} elapsed={:.1}s",
+                        batches.len(),
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+            };
+            let result = match name {
+                "one-server" => drivers::one(&cfg, &setup, batches, &mut m, start, &mut progress),
+                _ => workers.as_ref().unwrap().install(|| {
+                    if name == "naive" {
+                        drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress)
+                    } else {
+                        drivers::waves(&cfg, &setup, batches, &mut m, start, &mut progress)
+                    }
+                }),
+            };
+            let status = result.err().unwrap_or("ok");
+            failed |= status != "ok";
+            if status == "ok" {
+                assert_eq!(
+                    m.checked,
+                    batches.iter().map(|b| b.queries.len()).sum::<usize>()
+                );
+            }
+            let one = name == "one-server";
+            let row = |batches: &[Batch], m: &Metrics| {
+                let real: usize = batches
+                    .iter()
+                    .map(|b| b.values.iter().flatten().count())
+                    .sum();
+                let kills: usize = batches
+                    .iter()
+                    .flat_map(|b| &b.ops)
+                    .filter(|op| op.kill.is_some())
+                    .count();
+                let fields = vec![
+                    name.to_string(),
+                    status.into(),
+                    if a.b("trace") {
+                        "trace".into()
+                    } else {
+                        "synthetic".into()
+                    },
+                    cfg.seed.to_string(),
+                    cfg.mu.to_string(),
+                    setup.len().to_string(),
+                    batches.last().map_or(setup.len(), |b| b.live).to_string(),
+                    batches.len().to_string(),
+                    (K * batches.len()).to_string(),
+                    real.to_string(),
+                    kills.to_string(),
+                    (if one { cfg.one_s } else { S }).to_string(),
+                    (if one { 0 } else { cfg.t }).to_string(),
+                    if one { "none".into() } else { kem.clone() },
+                    if one { cfg.pir.clone() } else { "dpf".into() },
+                    cfg.bytes.to_string(),
+                    m.row.to_string(),
+                    m.aux.to_string(),
+                    m.setup.to_string(),
+                    m.write.to_string(),
+                    m.probes.to_string(),
+                    m.merges.to_string(),
+                    m.rounds.to_string(),
+                    m.owner.to_string(),
+                    m.control.to_string(),
+                    m.record.to_string(),
+                    m.refreshes.to_string(),
+                    m.refresh.to_string(),
+                    m.dpf.to_string(),
+                    m.inputs.to_string(),
+                    m.gates.to_string(),
+                    m.dealer.to_string(),
+                    m.triples.to_string(),
+                    m.ands.to_string(),
+                    m.dabits.to_string(),
+                    m.edabits.to_string(),
+                    m.state.to_string(),
+                    m.hint.to_string(),
+                    m.checked.to_string(),
+                    m.read_rounds.to_string(),
+                    m.up.to_string(),
+                    m.down.to_string(),
+                    m.server.to_string(),
+                    m.read.to_string(),
+                    epoch.to_string(),
+                    if name == "waves" {
+                        cfg.schedule.rounds().to_string()
+                    } else {
+                        String::new()
+                    },
+                    m.field_dealer.to_string(),
+                    if one {
+                        String::new()
+                    } else {
+                        threads.to_string()
+                    },
+                ];
+                fields.join(",")
+            };
+            verified += m.checked;
+            if let Some(file) = &mut matched {
+                if completed < common && status == "ok" {
+                    let snapshot = if common_len == batches.len() {
+                        &m
+                    } else {
+                        checkpoint.as_ref().expect("missing prefix metrics")
+                    };
+                    writeln!(file, "{}", row(&batches[..common_len], snapshot)).unwrap();
+                    file.flush().unwrap();
+                }
+            }
+            writeln!(out, "{}", row(batches, &m)).unwrap();
+            out.flush().unwrap();
+            eprintln!(
+                "evaluate epoch={epoch} variant={name} status={status} checked={} write_rounds={}",
+                m.checked, m.rounds
+            );
+        }
+        completed += batches.len();
+    };
+    let n = a.u("batches", if a.b("trace") { 0 } else { 1 });
+    if a.b("trace") {
+        trace(&cfg, &a, n, &mut evaluate);
+    } else {
+        assert!(n > 0);
+        let (setup, raw) = synthetic(&cfg, a.f("load", 0.45), n);
+        evaluate(0, setup, raw);
+    }
+    assert!(
+        !failed,
+        "at least one placement failed. See status in the CSV"
+    );
+    assert!(
+        verified > 0,
+        "no live keys to check. Lower --theta or increase --batches"
+    );
+}

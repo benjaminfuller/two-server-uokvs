@@ -4,7 +4,10 @@
 //! the benchmark drivers.
 
 pub mod apply;
+pub mod eval;
+mod marks;
 pub mod mkse;
 pub mod mpc;
 pub mod reads;
 pub mod walk;
+pub mod waves;

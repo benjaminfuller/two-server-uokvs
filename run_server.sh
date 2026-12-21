@@ -1,31 +1,112 @@
 #!/usr/bin/env bash
 # Full-size runs of the simulations and microbenchmarks for the two-server paper.
-# Usage:  ./run_server.sh            (default sizes; needs about 10 GB of RAM)
-#         BIG=1 ./run_server.sh      (benchmarks at 16 GB, needs about 40 GB of RAM)
+# Usage:  ./run_server.sh            (full suite, including English history)
+#         BIG=1 ./run_server.sh      (larger DPF benchmarks within the full suite)
 #         ONLY=sim ./run_server.sh   (simulations only; ONLY=bench benchmarks only; ONLY=ring the landing-ring grid only;
 #                                     ONLY=mkse the 2PC walk checks and the MKSE benchmark on Enron)
+#         ONLY=compare ./run_server.sh  (original walk, owner BFS and wave model)
+#         ONLY=evaluate ./run_server.sh (three executed ValMap variants, synthetic)
+#         ONLY=enwiki-64 ./run_server.sh (bundled 64-article sample, no dump download)
+#         ONLY=enwiki-evaluate ./run_server.sh (execute all three on the last 20%)
+#         ONLY=enwiki ./run_server.sh   (unlimited three-way English history comparison)
+#         ONLY=enwiki-mkse ./run_server.sh (separate log and DocMap accounting)
+#         ./run_enwiki.sh              (download English history and compare all three)
+# Use traces/enwiki.tsv, ENWIKI_DUMP_DIR, or ENWIKI_DATE=YYYY-MM-01 for remote import.
 # The MKSE stage needs updatable-okvs (branch two-server-lib) checked out next to
 # this repository (../updatable-okvs) and the Enron data at ./data (DATA=...).
 # Results go to results/<host>-<date>/, one text file per experiment.
 set -euo pipefail
 cd "$(dirname "$0")"
 
+TRACES=${TRACES:-traces}
+ENWIKI_TRACE=${ENWIKI_TRACE:-$TRACES/enwiki${ENWIKI_DATE:+-$ENWIKI_DATE}.tsv}
+ONLY=${ONLY:-}
+english=false
+if [[ -z "$ONLY" || "$ONLY" == enwiki || "$ONLY" == enwiki-evaluate || "$ONLY" == enwiki-64 ]]; then english=true; fi
+
+prepare_history() {
+  local python=${PYTHON:-python3} data=../updatable-okvs/data
+  local -a source_args
+  if [[ "$ONLY" == enwiki-64 ]]; then
+    # Never fall through to the full-history downloader for the small run.
+    "$python" - "$ENWIKI_TRACE" <<'PY'
+import hashlib, pathlib, sys
+trace = pathlib.Path(sys.argv[1])
+if hashlib.sha256(trace.read_bytes()).hexdigest() != "04fd41752ee8fa942e187d939586aa701b05eb78f5ce52ff04664d35a59cc8d1":
+    sys.exit("Bundled enwiki-64 trace checksum mismatch")
+print(f"Verified {trace} (64 articles, 4901 events)")
+PY
+    return
+  fi
+  if [[ ! -s "$ENWIKI_TRACE" ]]; then
+    if [[ -n "${ENWIKI_DUMP_DIR:-}" ]]; then
+      source_args=(--directory "$ENWIKI_DUMP_DIR")
+    elif [[ -n "${ENWIKI_DATE:-}" ]]; then
+      source_args=(--date "$ENWIKI_DATE")
+    elif [[ "$ONLY" == mkse ]]; then
+      return 0
+    else
+      echo "Missing $ENWIKI_TRACE. Use ./run_enwiki.sh to download, or supply ENWIKI_DUMP_DIR or ENWIKI_DATE." >&2
+      return 2
+    fi
+    mkdir -p "$TRACES"
+    if ! "$python" -c 'import nltk, tqdm' >/dev/null 2>&1; then
+      local venv="$TRACES/.enwiki-venv"
+      if [[ ! -x "$venv/bin/python" ]]; then "$python" -m venv "$venv"; fi
+      python="$venv/bin/python"
+      if ! "$python" -c 'import nltk, tqdm' >/dev/null 2>&1; then
+        "$python" -m pip install -r "$data/requirements.txt"
+      fi
+    fi
+    echo "Preparing $ENWIKI_TRACE from ${source_args[*]}"
+    "$python" "$data/enwiki_trace.py" "$ENWIKI_TRACE" "${source_args[@]}" --jobs "${ENWIKI_JOBS:-2}"
+  fi
+  local header
+  header=$(head -n 1 "$ENWIKI_TRACE")
+  if [[ -n "${ENWIKI_DATE:-}" && "$header" != "# enwiki $ENWIKI_DATE "* ]]; then
+    echo "Expected an enwiki $ENWIKI_DATE trace in $ENWIKI_TRACE" >&2
+    return 2
+  fi
+  if grep -Eqi 'enwiki-subset|simplewiki|sample 0\.|changes-only True' <<<"$header"; then
+    echo "Expected a complete English Wikipedia article trace in $ENWIKI_TRACE" >&2
+    return 2
+  fi
+  echo "Input $ENWIKI_TRACE ($header)"
+}
+
 export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}"
 # frodo-pir (a dependency of updatable-okvs) uses portable_simd
 export RUSTC_BOOTSTRAP=1
-cargo build --release
+EVAL_KEM=${EVAL_KEM:-class-group}
+if [[ "$english" == true || "$ONLY" == evaluate ]]; then
+  case "$EVAL_KEM" in
+    class-group|scalar) ;;
+    *) echo "EVAL_KEM must be class-group or scalar" >&2; exit 2 ;;
+  esac
+fi
+if [[ ( "$english" == true || "$ONLY" == evaluate ) && "$EVAL_KEM" == class-group ]]; then
+  if [[ "$(uname -s)" == Darwin ]] && command -v brew >/dev/null 2>&1; then
+    prefix=$(brew --prefix)
+    ssl=$(brew --prefix openssl@3)
+    export CMAKE_PREFIX_PATH="$ssl:$prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+    export LIBRARY_PATH="$prefix/lib:$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+  fi
+  cargo build --release --locked --features mkse2/class-group
+else
+  cargo build --release --locked
+fi
 SIM="${CARGO_TARGET_DIR:-target}/release/sim"
 BENCH="${CARGO_TARGET_DIR:-target}/release/bench"
 MKSE2="${CARGO_TARGET_DIR:-target}/release/mkse2"
 
-OUT="${OUT_ROOT:-results}/$(hostname -s)-$(date +%Y%m%d-%H%M)"
+OUT="${OUT_ROOT:-results}/$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT"
 {
   echo "host: $(hostname)"
   echo "date: $(date -Iseconds)"
   echo "commit: $(git rev-parse --short HEAD 2>/dev/null || echo none)"
-  echo "cpu: $(lscpu 2>/dev/null | grep -m1 'Model name' | sed 's/.*: *//' || sysctl -n machdep.cpu.brand_string)"
-  echo "cores: $(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+  echo "cpu: $(lscpu 2>/dev/null | grep -m1 'Model name' | sed 's/.*: *//' || sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)"
+  echo "cores: $(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN)"
   echo "rustc: $(rustc --version)"
 } > "$OUT/machine.txt"
 cat "$OUT/machine.txt"
@@ -33,6 +114,46 @@ cat "$OUT/machine.txt"
 MU=${MU:-$((1 << 20))}
 OPS=$((4 * MU))
 run() { local name=$1; shift; echo "== $name: $*"; "$@" | tee "$OUT/$name.txt"; }
+
+if [[ "$ONLY" == enwiki-64 ]]; then ENWIKI_TRACE=samples/enwiki-64.tsv; fi
+if [[ "$english" == true || "$ONLY" == enwiki-mkse || "$ONLY" == mkse ]]; then
+  prepare_history 2>&1 | tee "$OUT/prepare_enwiki.log"
+fi
+
+# Use the same table parameters for both workloads. The full history run
+# always measures every scheduled batch on all three implementations.
+run_evaluation() {
+  local label=$1
+  shift
+  local -a eval_opts=(--kem "$EVAL_KEM" --pir "${EVAL_PIR:-frodo}"
+    --seed "${EVAL_SEED:-1}" --bytes "${EVAL_BYTES:-8157}" --checks "${EVAL_CHECKS:-1}"
+    --t "${EVAL_T:-8}" --load "${EVAL_LOAD:-0.45}" --one-s "${EVAL_ONE_S:-4}")
+  if [[ -n "${EVAL_RECORD_THREADS:-}" ]]; then eval_opts+=(--record-threads "$EVAL_RECORD_THREADS"); fi
+  if [[ -n "${EVAL_MU:-}" ]]; then eval_opts+=(--mu "$EVAL_MU"); fi
+  run "$label" "$MKSE2" evaluate "${eval_opts[@]}" "$@" --out "$OUT/$label.csv" 2>&1 | tee "$OUT/$label.log"
+}
+
+if [[ -z "$ONLY" || "$ONLY" == evaluate ]]; then
+  run_evaluation evaluate --variant "${EVAL_VARIANT:-all}" --batches "${EVAL_BATCHES:-1}" --wave-rounds "${EVAL_WAVE_ROUNDS:-14}"
+fi
+if [[ "$ONLY" == enwiki-64 ]]; then
+  # Keep all updates in a single epoch for this small, frequently edited set.
+  run_evaluation evaluate_enwiki_64 --trace "$ENWIKI_TRACE" --build-frac 0.8 --max-events 0 \
+    --doc-spare 32 --b 100 --theta 1 --variant all --batches 0 --wave-rounds 14
+elif [[ "$english" == true ]]; then
+  selection=(--variant all --batches 0 --wave-rounds 14)
+  if [[ "$ONLY" == enwiki-evaluate ]]; then
+    selection=(--variant "${EVAL_VARIANT:-all}" --batches "${EVAL_BATCHES:-0}" --wave-rounds "${EVAL_WAVE_ROUNDS:-14}")
+  fi
+  run_evaluation evaluate_enwiki --trace "$ENWIKI_TRACE" --build-frac 0.8 --max-events 0 \
+    --b "${EVAL_B:-3000}" --theta "${EVAL_THETA:-203}" "${selection[@]}"
+fi
+
+if [[ -z "${ONLY:-}" || "${ONLY:-}" == "compare" ]]; then
+  # 32 batches of 31 replacements span exactly 31 ring merges.
+  run placement_compare "$MKSE2" compare mu="${COMPARE_MU:-1024}" load="${COMPARE_LOAD:-0.45}" \
+    batches="${COMPARE_BATCHES:-32}" L="${COMPARE_L:-256}" seed="${COMPARE_SEED:-1}"
+fi
 
 if [[ -z "${ONLY:-}" || "${ONLY:-}" == "sim" ]]; then
   # Table 3 of the paper (relay padding), at the paper's size and at 2^20.
@@ -131,7 +252,6 @@ if [[ -z "${ONLY:-}" || "${ONLY:-}" == "mkse" ]]; then
   fi
   # Timestamped traces (build them with updatable-okvs/data/enron_trace.py and
   # wiki_trace.py): setup with the first 80% of events, then replay in order.
-  TRACES=${TRACES:-traces}
   for tr in enron wiki; do
     if [[ -f "$TRACES/$tr.tsv" ]]; then
       run "mkse_trace_$tr" $MKSE2 mkse --trace "$TRACES/$tr.tsv" --build-frac 0.8 \
@@ -141,5 +261,14 @@ if [[ -z "${ONLY:-}" || "${ONLY:-}" == "mkse" ]]; then
       echo "no $TRACES/$tr.tsv: skipping the $tr trace run (set TRACES)"
     fi
   done
+fi
+if [[ -z "${ONLY:-}" || "${ONLY:-}" == enwiki-mkse || ( "${ONLY:-}" == mkse && -s "$ENWIKI_TRACE" ) ]]; then
+  # Keep the prefix benchmark above separate. Replay every English article
+  # event, using the first 80% to materialize the base and measuring the last 20%.
+  run mkse_trace_enwiki "$MKSE2" mkse --trace "$ENWIKI_TRACE" --stream-trace --build-frac 0.8 \
+    --max-appends 0 --max-events 0 --waves --s 8 --b "${ENWIKI_BATCH_APPENDS:-10000}" \
+    --search-every "${ENWIKI_SEARCH_EVERY:-50000000}" --search-sample "${ENWIKI_SEARCH_SAMPLE:-4}" \
+    --reads "${ENWIKI_READS:-1}" --twopc-ops "${TWOPC_OPS:-512}" \
+    --label trace_enwiki --out-prefix "$OUT/mkse/trace_enwiki" --summary "$OUT/mkse_summary.csv" 2>&1 | tee "$OUT/enwiki.log"
 fi
 echo "results in $OUT"

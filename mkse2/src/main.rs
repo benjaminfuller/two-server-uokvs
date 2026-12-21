@@ -3,11 +3,15 @@
 //!   walk-check   the 2PC walk against the plaintext reference, operation by
 //!                operation (small tables)
 //!   walk-bench   cost of the 2PC walk per operation at a given table size
+//!   compare      replay version replacements on the two baselines and the wave model
+//!   evaluate     query the actual encrypted outputs of all three ValMap implementations
 //!   mkse         the MKSE workload (Enron or synthetic) on the two-server
 //!                design: 2PC ValMap operations, DPF reads (see `mkse.rs`)
 //!
-//! Arguments are key=value, except for `mkse`, which takes the `--flag value`
-//! options of `uokvs_bench design` (plus its own, see `mkse.rs`).
+//! Arguments are key=value except for `mkse` and `evaluate`, which use
+//! --flag value. See EVALUATION.md for the executed comparison.
+
+mod compare;
 
 use mkse2::apply::{ApplyCost, Records};
 use mkse2::walk::{random_item, Coins, Cost, MergeCoins, OpIn, RefTable, SharedTable, WCfg};
@@ -47,14 +51,18 @@ fn wcfg(a: &HashMap<String, String>, mu: usize) -> WCfg {
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let cmd = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-    let a = if cmd == "mkse" { HashMap::new() } else { args(argv.get(2..).unwrap_or(&[])) };
+    let a = if matches!(cmd, "mkse" | "evaluate") { HashMap::new() } else { args(argv.get(2..).unwrap_or(&[])) };
     match cmd {
         "walk-check" => walk_check(&a),
         "walk-bench" => walk_bench(&a),
+        "compare" => compare::run(&a),
+        "evaluate" => mkse2::eval::run(&argv[2..]),
         "mkse" => mkse2::mkse::run(argv.get(2..).unwrap_or(&[])),
         _ => {
             eprintln!(
-                "usage: mkse2 <walk-check|walk-bench> [key=value ...] | mkse2 mkse [--flag value ...]\n\
+                "usage: mkse2 <walk-check|walk-bench|compare> [key=value ...] | mkse2 <mkse|evaluate> [--flag value ...]\n\
+                 evaluate --variant all|naive|one-server|waves [--wave-rounds 14|10|18] [--record-threads N] [--naive-batches N --one-batches N --matched-out FILE] --mu 128 --batches 1 --checks 1 --bytes 8157 --kem scalar|class-group --pir frodo|spiral [--trace FILE --build-frac 0.8 --doc-spare 0.2 --b 20 --theta 1 --batches 0] [--out FILE]\n\
+                 compare: variant=all|naive|one-server|waves mu=1024 load=0.45 batches=2 seed=1 L=256 one_s=4\n\
                  walk-check: mu=512 s=8 alpha=10 t=8 sigma=32 r=1 B=8 productive=0 merge_walks=1 load=0.45 ops=3000 kill=0.4 dummy=0.2 seed=1\n\
                  walk-bench: mu=262144 s=8 alpha=10 t=8 sigma=64 r=1 B=32 productive=0 merge_walks=1 load=0.45 ops=200 kill=0.5 seed=1"
             );

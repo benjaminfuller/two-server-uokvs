@@ -4,23 +4,174 @@ Simulations, microbenchmarks, and an implementation of the full two-server
 design's write path, for the two-server, multi-owner UOKVS paper
 (`../twoserver/main.tex`). `sim` runs the placement process in the clear;
 `mkse2` runs it as a two-party computation and benchmarks the whole MKSE
-system on Enron.
+system on Enron and Wikipedia.
 
 ## Build and run
 
+For a day on the 96-core benchmark host, use `./run_parallel.py auto`.
+On first use it downloads five English Wikipedia history ranges (823 MB)
+and generates the cached trace. Run `./run_parallel.py prepare` ahead of
+time to keep this step outside the 24-hour budget. The runner builds the
+encrypted evaluator, runs short pilots and selects an English Wikipedia
+subset using the measured throughput of all three variants.
+Use `./run_parallel.py estimate` to stop after calibration. See the
+[parallel evaluation instructions](EVALUATION.md#parallel-evaluation).
+
+For the small English Wikipedia comparison, run `ONLY=enwiki-64 ./run_server.sh`.
+It uses the [bundled 64-article trace](samples/README.md). It never invokes
+the full Wikipedia downloader. Use the same build dependencies described
+under [English Wikipedia history](#english-wikipedia-history).
+
 ```
-cargo build --release
-./run_server.sh                # full sizes (mu = 2^20); about 10 GB of RAM
-BIG=1 ./run_server.sh          # benchmarks at a 16 GB database; about 40 GB of RAM
+RUSTC_BOOTSTRAP=1 cargo build --release
+./run_server.sh                # full suite including English Wikipedia
+BIG=1 ./run_server.sh          # also use a 16 GB database for the microbenchmarks
 ONLY=sim ./run_server.sh       # simulations only (ONLY=bench: benchmarks only)
 ONLY=ring ./run_server.sh      # only the landing-ring grid
-ONLY=mkse ./run_server.sh      # the 2PC walk checks and the MKSE benchmark on Enron
+ONLY=mkse ./run_server.sh      # the 2PC walk checks and available MKSE traces
+ONLY=enwiki-64 ./run_server.sh # bundled 64 articles, 32 batches, all three variants
+./run_enwiki.sh                # download the pinned English export and run all three
+ONLY=enwiki ./run_server.sh    # complete three-way replay with a supplied history
+ONLY=enwiki-mkse ./run_server.sh  # separate MKSE log and DocMap accounting
+ONLY=evaluate ./run_server.sh  # all three ValMaps, full encryption, synthetic
+ONLY=enwiki-evaluate ./run_server.sh  # configurable English replay for pilot runs
 MU=65536 ./run_server.sh       # smaller simulations
 ```
 
 Results go to `results/<host>-<date>/`, one text file per experiment, plus
 `machine.txt` and `stash_summary.txt`. The stash grid runs one process per core.
-All benchmark timings are single-threaded.
+The standalone DPF and placement microbenchmarks remain single-threaded.
+
+## English Wikipedia history
+
+Run from `twoserver-impl` with the matching `../updatable-okvs` source
+alongside it. The server bundle contains both. On a 64-bit Linux host use
+current stable Rust with Cargo, a C++ toolchain, CMake, GMP including
+libgmpxx, OpenSSL development headers, Python 3.10+ with venv, and GNU sort.
+The build needs network access for Cargo dependencies. For example, on
+Debian or Ubuntu with Rust installed, the system packages are
+`build-essential cmake pkg-config libgmp-dev libssl-dev python3 python3-venv git`.
+
+```sh
+./run_enwiki.sh
+```
+
+This builds the class-group evaluator first, downloads the
+[December 2026 English history](https://dumps.wikimedia.org/other/mediawiki_content_history/enwiki/2026-12-01/xml/bzip2/),
+and creates `traces/enwiki-2026-12-01.tsv`. It then executes the original
+sequential 2PC walk, one-server BFS with FrodoPIR, and the 14-round four-wave
+controller on the same batches. Find the per-epoch CSV in
+`results/<host>-<date>/evaluate_enwiki.csv`, with separate import and replay
+logs in that directory. The shell returns a failure if an import, placement
+or read check fails.
+
+```sh
+# Put the trace, scratch files and results on large mounted volumes
+TRACES=/scratch/history OUT_ROOT=/data/results ./run_enwiki.sh
+# Reuse a prepared trace or a local export with its SHA256SUMS
+ENWIKI_TRACE=/data/enwiki.tsv ./run_enwiki.sh
+ENWIKI_DUMP_DIR=/data/enwiki/2026-12-01/xml/bzip2 ./run_enwiki.sh
+# Run the entire server suite on the downloaded trace
+ENWIKI_DATE=2026-12-01 ./run_server.sh
+```
+
+Set `ENWIKI_DATE=YYYY-MM-01` to choose a different available export.
+A prepared `ENWIKI_TRACE` takes precedence. The wrapper requires this
+file to exist unless a source directory or date is also specified.
+The importer creates a virtual environment under `TRACES` if
+`${PYTHON:-python3}` lacks NLTK or tqdm. It downloads missing tokenizer
+resources on first use. The default is two workers (`ENWIKI_JOBS`).
+
+The export involves multi-terabyte network traffic. Each worker checks
+SHA-256 and discards each compressed shard after parsing. It retries
+transient failures and checksum mismatches up to four times. Rerun the same
+command to reuse completed ranges in `<trace>.parts/` and any finished TSV.
+Allow space for converted ranges, external sort and the final TSV at once.
+An interrupted evaluation starts again from the prepared trace. It holds
+the live corpus, one epoch of writes and the current encrypted table in
+memory. Both setup and replay can take substantial time. The small checks
+in [EVALUATION.md](EVALUATION.md) give costs for a single batch.
+
+The importer uses the Simple Wikipedia event rules on public main-namespace
+revisions. A document enters the index at its first revision with a recognized
+keyword. Later edits count even with unchanged keywords. Hidden text is
+skipped. Blanks and redirects remove an indexed document, and later content
+can reinsert it. Deleted pages absent from the
+public export cannot be recovered. The earlier Simple Wikipedia
+`traces/wiki.tsv` remains a separate prefix experiment.
+
+The English run counts chronological events in the whole TSV, excluding
+comments and blank lines. It applies the first `floor(0.8 * events)` to
+construct the live documents, lengths and postings. This folds replacements,
+deletions and reinserts into the base. A revision with no keyword change
+still counts. The reader saves the byte offset immediately after that prefix.
+The evaluator seeks to that offset and passes every remaining event through
+the log. The split is independent of physical file size and posting count.
+Each interval of 3,000 appends schedules 31 padded ValMap slots with a flush
+threshold of 203. The CSV counts these batches. Edits can produce multiple
+appends, and log entries can remain pending at the end of the trace.
+The full comparison always runs all three variants, uses 14 rounds per
+four-wave batch, and sets no event or batch limit. For a pilot run,
+`ONLY=enwiki-evaluate` accepts the overrides in [EVALUATION.md](EVALUATION.md).
+
+## Separate MKSE accounting run
+
+`ONLY=enwiki-mkse` and the full suite include the earlier log and DocMap
+experiment. Its dry run sizes the batch and deletion budgets. Set
+`ENWIKI_READS=0` to omit the PIR databases and sampled reads from this
+experiment. Defaults are 10,000 appends per scheduling interval
+(`ENWIKI_BATCH_APPENDS`) and four searches every 50 million appends
+(`ENWIKI_SEARCH_SAMPLE`, `ENWIKI_SEARCH_EVERY`), plus endpoint samples.
+
+The original walk executes the first 512 operations in 2PC and charges
+the measured mean for subsequent operations. Set `TWOPC_OPS=all` to run
+every operation. The four-wave clear model takes the actual insert and
+replacement counts of every scheduled batch. It generates random candidate
+positions and random live deletion targets, starts fresh at ValMap rebuilds,
+and splits wide batches into padded groups of 31. It reports any placement
+failure separately. The search CSV retains the original measured DPF costs
+and adds the modeled 56-slot download and total ValMap download. Searches
+use the existing MKSE read database, with a single candidate pass.
+
+## Executed three-way comparison
+
+Use [the evaluation guide](EVALUATION.md) for the full cost breakdown and
+example runs. The `evaluate` command feeds the same versioned payloads to
+the original walk, one-server BFS and four-wave controller. Each
+queries the encrypted database it updates. `ONLY=enwiki-evaluate` runs
+every scheduled ValMap batch of the 20% suffix by default. It is much
+more expensive than the MKSE accounting run above.
+
+## Fast placement comparison
+
+Use the sibling checkout described under [the MKSE benchmark](#the-two-server-mkse-benchmark-mkse2).
+From this directory run
+
+```sh
+RUSTC_BOOTSTRAP=1 cargo build --release --locked -p mkse2
+target/release/mkse2 compare
+target/release/mkse2 compare variant=naive batches=32
+target/release/mkse2 compare variant=one-server
+target/release/mkse2 compare variant=waves mu=1048576 load=0.75 batches=33825
+ONLY=compare ./run_server.sh  # save a 32-batch run of all three
+```
+
+`compare` defaults to `variant=all mu=1024 load=0.45 batches=2 seed=1 L=256 one_s=4`.
+Each batch replaces 31 distinct live versions. All variants use the same
+seeded stream of old and new keys and the same candidate hash. The setup
+fill is excluded from round and probe averages. A capacity failure stops
+that variant and prints its step. The other variants continue.
+
+| Variant | Code exercised | Interpretation |
+| --- | --- | --- |
+| `naive` | Original `SharedTable::op`, kill DPFs, `SharedTable::merge` and both record shuffles | The roughly 250-round random walk. Eight candidates, ten steps, 64 stash slots, one ring slot per write and one productive walk every 32 writes. |
+| `one-server` | One-server UOKVS `Table::remove`, `insert` and `lookup` | Owner-side BFS with invalidation, four candidates, 20 expansions and 16 stash slots. Set `one_s=8` for equal candidate counts. There is still owner work and communication. |
+| `waves` | Clear four-wave Robin Hood reference | Eight candidates, one attempt per movable item per wave, 56 buffer slots, 348 padded probes per batch. No measured 2PC depth. |
+
+For a full ring cycle use `batches=32`. For a quick depth check `L=1`
+reduces the record payload. The original `walk-check`, `walk-bench` and
+`mkse` commands remain available. See [the comparison notes](PLACEMENT.md)
+for measured results, assumptions and candidate online schedules.
 
 ## What each experiment checks
 
@@ -69,10 +220,10 @@ their items' candidate positions as shares, so no PRF is evaluated in 2PC.
 
 ## Not measured here
 
-The class-group KEM of the record refresh (a placeholder carries the KEM
-scalar in the clear so that tests can decrypt), the dealer (an OT- or
-PCG-based offline phase; its output is counted), joint rebuilds, and network
-time (rounds and bytes are reported).
+The legacy `walk-bench`, `compare` and `mkse` paths use the scalar
+placeholder. `evaluate --kem class-group` measures the experimental KEM.
+All runs assume a dealer. They exclude a distributed OT or PCG replacement
+for it, a private joint rebuild and network latency.
 
 ## Layout
 
@@ -80,5 +231,6 @@ time (rounds and bytes are reported).
 - `sim/src/relay.rs`: the single-server relay experiment.
 - `bench/src/dpf.rs`: a Boyle-Gilboa-Ishai DPF with a fixed-key AES PRG: XOR outputs (reads, writes), additive F_p outputs (kill marks), and multi-key read passes.
 - `bench/src/fp.rs`: arithmetic modulo 2^61 - 1.
+- `mkse2/src/eval/`: executed sampled or full ValMap experiments, garbled controller and serialized R2 records.
 - `mkse2/src/`: `mpc.rs`, `walk.rs`, `apply.rs`, `reads.rs`, `mkse.rs` (above).
 - `RESULTS.md`: results of the small runs so far.

@@ -137,7 +137,31 @@ fn perm_pass(m: &mut Mpc, rows: &[Vec<A>], perm: &[usize], holder: usize, cost: 
 /// shared one-hot source of each destination over that layout. Returns the
 /// records of the destinations, in order.
 pub fn apply(m: &mut Mpc, g: &Gens, sources: Vec<Record>, cols: &[usize], dest: &[Vec<B>], rng: &mut StdRng) -> (Vec<Record>, ApplyCost) {
+    assert_eq!(sources.len(), cols.len());
     let n = sources.len();
+    let (p0,p1,tau,mut cost)=routing(m,cols,dest,rng);
+    // records: server 0 permutes and refreshes, then server 1
+    let tr = Instant::now();
+    let mut list = sources;
+    for perm in [&p0, &p1] {
+        let mut next: Vec<Option<Record>> = vec![None; n];
+        for (i, mut r) in list.into_iter().enumerate() {
+            refresh(g, &mut r, rng);
+            next[perm[i]] = Some(r);
+        }
+        list = next.into_iter().map(|r| r.unwrap()).collect();
+        cost.refreshes += n;
+        cost.record_bytes += (n * g.l() * 32) as u64;
+    }
+    cost.refresh_s = tr.elapsed().as_secs_f64();
+    let out = tau.iter().map(|&j| list[j].clone()).collect();
+    (out, cost)
+}
+
+/// Control plane shared by the original benchmark and the serialized record evaluator.
+pub(crate) fn routing(m:&mut Mpc, cols:&[usize], dest:&[Vec<B>], rng:&mut StdRng)
+    -> (Vec<usize>,Vec<usize>,Vec<usize>,ApplyCost) {
+    let n = cols.len();
     let mut cost = ApplyCost { sources: n, dests: dest.len(), ..Default::default() };
     m.start();
     let st0 = m.st.clone();
@@ -168,26 +192,11 @@ pub fn apply(m: &mut Mpc, g: &Gens, sources: Vec<Record>, cols: &[usize], dest: 
         })
         .collect();
     cost.other_s += t0.elapsed().as_secs_f64();
-    // records: server 0 permutes and refreshes, then server 1
-    let tr = Instant::now();
-    let mut list = sources;
-    for perm in [&p0, &p1] {
-        let mut next: Vec<Option<Record>> = vec![None; n];
-        for (i, mut r) in list.into_iter().enumerate() {
-            refresh(g, &mut r, rng);
-            next[perm[i]] = Some(r);
-        }
-        list = next.into_iter().map(|r| r.unwrap()).collect();
-        cost.refreshes += n;
-        cost.record_bytes += (n * g.l() * 32) as u64;
-    }
-    cost.refresh_s = tr.elapsed().as_secs_f64();
-    let out = tau.iter().map(|&j| list[j].clone()).collect();
     let st = m.st.minus(&st0);
     cost.ctl_bytes += st.bytes;
     // the two record transfers run alongside the control rounds
     cost.rounds = m.rounds().max(2);
-    (out, cost)
+    (p0,p1,tau,cost)
 }
 
 /// The replicated records (identical at both servers): buckets (created on

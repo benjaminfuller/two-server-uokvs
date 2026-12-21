@@ -1,0 +1,352 @@
+{
+  "snapshot": "enwiki-2026-12-01",
+  "sources": [
+    {
+      "first": 29836467,
+      "last": 29848702,
+      "filename": "enwiki-2026-12-01-p29836467p29848702.xml.bz2",
+      "sha256": "c6aae26a68d93448d27b2dccac848c654252532f253270353602959d8eb8092c"
+    },
+    {
+      "first": 40053417,
+      "last": 40068231,
+      "filename": "enwiki-2026-12-01-p40053417p40068231.xml.bz2",
+      "sha256": "46db5fa4ef5c0d7ac1bf2c68eacb624854115c5a3a9d3aa3f7970a0f73a626b0"
+    },
+    {
+      "first": 43750566,
+      "last": 43758734,
+      "filename": "enwiki-2026-12-01-p43750566p43758734.xml.bz2",
+      "sha256": "c413ee4abf97cc256fb10593e0f759b844a026cfbb74fb60e6cfb598efc29a42"
+    },
+    {
+      "first": 57982894,
+      "last": 58014817,
+      "filename": "enwiki-2026-12-01-p57982894p58014817.xml.bz2",
+      "sha256": "7928cd6a83abda0cdd7a54cade4b4fadf452043fcdfbca91bf4475ff4b536adf"
+    },
+    {
+      "first": 81333374,
+      "last": 81363906,
+      "filename": "enwiki-2026-12-01-p81333374p81363906.xml.bz2",
+      "sha256": "4d267faf97d3f26db06a5de67ee2528381f25a9bffc04fc8c21beeed8fa73a38"
+    }
+  ],
+  "samples": [
+    {
+      "articles": 527,
+      "events": 50024,
+      "base": 40019,
+      "replay": 10005,
+      "sha256": "8a1263294bffd8711146eba834f90e14289314e775a9f447ecc174decc8e2e52",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 32768,
+          "initial": 9301,
+          "batches": 423,
+          "writes": 13040,
+          "kills": 12122,
+          "live": 10219
+        },
+        {
+          "epoch": 1,
+          "mu": 32768,
+          "initial": 9584,
+          "batches": 56,
+          "writes": 1703,
+          "kills": 1562,
+          "live": 9725
+        }
+      ]
+    },
+    {
+      "articles": 1200,
+      "events": 114762,
+      "base": 91809,
+      "replay": 22953,
+      "sha256": "5cd1b3a41e3c55d7806fa33943b726028275471db3bae75b4a45716f9a7a2975",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 32768,
+          "initial": 13642,
+          "batches": 824,
+          "writes": 21667,
+          "kills": 20909,
+          "live": 14400
+        },
+        {
+          "epoch": 1,
+          "mu": 32768,
+          "initial": 13826,
+          "batches": 417,
+          "writes": 11062,
+          "kills": 10589,
+          "live": 14299
+        }
+      ]
+    },
+    {
+      "articles": 1736,
+      "events": 154447,
+      "base": 123557,
+      "replay": 30890,
+      "sha256": "fd5cf631b7ea5a1a8aa6b386312e8877ddbf764a302012d0fd5a9c355c6388de",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 15434,
+          "batches": 1091,
+          "writes": 26533,
+          "kills": 25720,
+          "live": 16247
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 15787,
+          "batches": 617,
+          "writes": 15957,
+          "kills": 15419,
+          "live": 16325
+        }
+      ]
+    },
+    {
+      "articles": 2048,
+      "events": 177674,
+      "base": 142139,
+      "replay": 35535,
+      "sha256": "36ef035a1cdd08ad1c7488bdb7cc3885bfc901f0f535501e8265b34d0aa9d2ae",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 16147,
+          "batches": 1255,
+          "writes": 30548,
+          "kills": 29711,
+          "live": 16984
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 16464,
+          "batches": 768,
+          "writes": 20146,
+          "kills": 19554,
+          "live": 17056
+        }
+      ]
+    },
+    {
+      "articles": 2535,
+      "events": 207311,
+      "base": 165848,
+      "replay": 41463,
+      "sha256": "d3f73754d127bbc9c14e17a3d15aad356e99e183d6549a4b511f03c80b7250ef",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 17335,
+          "batches": 1544,
+          "writes": 38750,
+          "kills": 37765,
+          "live": 18320
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 17763,
+          "batches": 692,
+          "writes": 18239,
+          "kills": 17777,
+          "live": 18225
+        }
+      ]
+    },
+    {
+      "articles": 3072,
+      "events": 241025,
+      "base": 192820,
+      "replay": 48205,
+      "sha256": "f39b490ac24e00fffe0c8f5f17f7ac5b94e42b20167bf09e5e8543448500f49d",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 18735,
+          "batches": 1977,
+          "writes": 51865,
+          "kills": 50753,
+          "live": 19847
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 19204,
+          "batches": 452,
+          "writes": 11654,
+          "kills": 11389,
+          "live": 19469
+        }
+      ]
+    },
+    {
+      "articles": 3584,
+      "events": 275125,
+      "base": 220100,
+      "replay": 55025,
+      "sha256": "2d87266ba7841b56e26705cfcaa6ced789802ca08f9d9fc023600730ee8c838b",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 19860,
+          "batches": 2353,
+          "writes": 62691,
+          "kills": 61468,
+          "live": 21083
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 20379,
+          "batches": 284,
+          "writes": 6867,
+          "kills": 6718,
+          "live": 20528
+        }
+      ]
+    },
+    {
+      "articles": 4096,
+      "events": 307504,
+      "base": 246003,
+      "replay": 61501,
+      "sha256": "e5e2838158cc12477e837f7222f3b944f06253fe6f69bfb831c45e56958c1e07",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 20825,
+          "batches": 2695,
+          "writes": 71150,
+          "kills": 69904,
+          "live": 22071
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 21334,
+          "batches": 173,
+          "writes": 3874,
+          "kills": 3800,
+          "live": 21408
+        }
+      ]
+    },
+    {
+      "articles": 4480,
+      "events": 331232,
+      "base": 264985,
+      "replay": 66247,
+      "sha256": "6633ded6bb5f7215f8aa0d579ba34b7b5297c5765324b1141bcb5aff996fc862",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 21554,
+          "batches": 2932,
+          "writes": 77373,
+          "kills": 76101,
+          "live": 22826
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 22055,
+          "batches": 143,
+          "writes": 3136,
+          "kills": 3079,
+          "live": 22112
+        }
+      ]
+    },
+    {
+      "articles": 4745,
+      "events": 350968,
+      "base": 280774,
+      "replay": 70194,
+      "sha256": "e5f452988a4b7e1e2fac2dba3e159b1683b6d669318bd94a56c612d07b0620cd",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 21943,
+          "batches": 3126,
+          "writes": 82416,
+          "kills": 81124,
+          "live": 23235
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 22451,
+          "batches": 84,
+          "writes": 1907,
+          "kills": 1865,
+          "live": 22493
+        }
+      ]
+    },
+    {
+      "articles": 5120,
+      "events": 360985,
+      "base": 288788,
+      "replay": 72197,
+      "sha256": "e4bca20083e7d7eb06fd4ca23ec197128d1131b8805f12591782c578d1d49c6a",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 22008,
+          "batches": 3502,
+          "writes": 95151,
+          "kills": 93291,
+          "live": 23868
+        }
+      ]
+    },
+    {
+      "articles": 5632,
+      "events": 376610,
+      "base": 301288,
+      "replay": 75322,
+      "sha256": "192e53ad2b8c36976e9cfd3bbd43ae156d0b027f219a3a3897733792efc9d301",
+      "epochs": [
+        {
+          "epoch": 0,
+          "mu": 65536,
+          "initial": 22085,
+          "batches": 3934,
+          "writes": 95164,
+          "kills": 92839,
+          "live": 24410
+        },
+        {
+          "epoch": 1,
+          "mu": 65536,
+          "initial": 23745,
+          "batches": 758,
+          "writes": 18508,
+          "kills": 18238,
+          "live": 24015
+        }
+      ]
+    }
+  ]
+}
