@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +45,33 @@ class ScaleTest(unittest.TestCase):
             self.assertTrue(b['meets_target'])
             self.assertEqual(b['max_batches'], (1 << e)//31)
             self.assertEqual(b['max_live'], (1 << e)*45//100)
+
+    def test_reuse_only_completed_ranges_without_overwriting(self):
+        full = self.root / 'data-store' / 'enwiki-2026-12-01.tsv'
+        old = self.root / 'traces' / (full.name + '.parts')
+        dest = full.parent / (full.name + '.parts')
+        old.mkdir(parents=True)
+        dest.mkdir(parents=True)
+        a, b = ('a'*64 + '.tsv', 'b'*64 + '.tsv')
+        (old / a).write_bytes(b'complete')
+        (old / b).write_bytes(b'old')
+        (dest / b).write_bytes(b'new')
+        (old / 'merged').write_bytes(b'partial')
+        (old / 'temp').mkdir()
+        with patch.object(scale.bench, 'ROOT', self.root):
+            scale.reuse_ranges(full)
+            scale.reuse_ranges(full)
+        self.assertEqual({p.name for p in dest.iterdir()}, {a,b})
+        self.assertEqual((dest / a).read_bytes(), b'complete')
+        self.assertEqual((dest / b).read_bytes(), b'new')
+        self.assertTrue((old / a).exists())
+
+    def test_data_store(self):
+        store = self.root / 'two-server-uokvs' / 'data-store'
+        with patch.dict(os.environ, {'HOME': str(self.root)}, clear=True):
+            self.assertEqual(scale.history_root(), store.resolve())
+            os.environ['TRACES'] = str(store / 'alternative')
+            self.assertEqual(scale.history_root(), store.resolve() / 'alternative')
 
     def log(self, path, batches):
         with path.open('w') as f:

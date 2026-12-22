@@ -2,6 +2,7 @@ target/
 results/
 data
 /traces/
+/data-store/
 /samples/enwiki-parallel.tsv.gz
 /samples/.enwiki-build-*/
 

@@ -27,12 +27,23 @@ From `twoserver-impl` on the host with the large disk, run
 ENWIKI_JOBS=8 ./run_scale.py auto
 ```
 
+For this full import, eight processes can convert ranges while only one
+downloads. A 429 pauses the shared transfer slot for at least 60 seconds,
+honoring a longer Retry-After. Use one importer per host and resume from
+the same directory to reuse completed ranges. Set `ENWIKI_USER_AGENT`
+to a descriptive client identifier with operator contact information
+as requested by [Wikimedia](https://dumps.wikimedia.org/).
+
 The default import is the December 2026 public English Wikipedia revision
 history. It checks compressed ranges against the dated SHA256SUMS, converts
 main-namespace revisions to posting deltas, and externally sorts them.
 Hidden text and deleted pages absent from public dumps are unavailable.
-Set `TRACES` to a large volume for ranges, sort scratch and the finished
-trace. Use `ENWIKI_TRACE` for an existing complete, dated importer TSV,
+The default `~/two-server-uokvs/data-store` holds downloaded shards during
+conversion, completed ranges, external sort files, the final TSV and the
+1% sample. Set `TRACES` to override this directory. On restart, the runner
+copies completed ranges from the checkout's original `traces/` directory,
+leaving existing files intact. Stop any earlier importer before restarting.
+Use `ENWIKI_TRACE` for an existing complete, dated importer TSV,
 or `ENWIKI_DUMP_DIR` for a local export. The import can require multiple
 terabytes of network traffic. Run `prepare` alone to prefetch or resume it.
 Run `baseline` or `continuous` separately to repeat only that experiment.

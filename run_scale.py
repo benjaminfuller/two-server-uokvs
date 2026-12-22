@@ -8,7 +8,10 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
+import tempfile
 import time
 
 import run_parallel as bench
@@ -87,19 +90,54 @@ def sample(full, cache):
     return trace, stats
 
 
+def reuse_ranges(full):
+    """Seed a new import with completed, manifest-keyed ranges from traces/."""
+    old = bench.ROOT / "traces" / (full.name + ".parts")
+    dest = full.parent / (full.name + ".parts")
+    if not old.is_dir() or old.resolve() == dest.resolve():
+        return
+    count = 0
+    for src in old.iterdir():
+        if not re.fullmatch(r"[a-f0-9]{64}\.tsv", src.name) or src.is_symlink() or not src.is_file():
+            continue
+        target = dest / src.name
+        if target.exists():
+            continue
+        dest.mkdir(parents=True, exist_ok=True)
+        # An interruption must never leave a partial range under a final name.
+        with tempfile.TemporaryDirectory(dir=dest) as scratch:
+            temp = Path(scratch) / src.name
+            shutil.copyfile(src, temp)
+            temp.replace(target)
+        count += 1
+    if count:
+        print(f"Reused {count} completed ranges from {old}", flush=True)
+
+
+def history_root():
+    # The benchmark checkout contains the data volume, even when the runner
+    # itself is invoked from an extracted source bundle elsewhere.
+    root = os.getenv("TRACES") or "~/two-server-uokvs/data-store"
+    return Path(root).expanduser().resolve()
+
+
 def prepare():
     date = os.environ.get("ENWIKI_DATE", "2026-12-01")
-    root = Path(os.environ.get("TRACES", bench.ROOT / "traces")).resolve()
-    full = Path(os.environ.get("ENWIKI_TRACE", root / f"enwiki-{date}.tsv")).resolve()
+    root = history_root()
+    root.mkdir(parents=True, exist_ok=True)
+    full = Path(os.environ.get("ENWIKI_TRACE", root / f"enwiki-{date}.tsv")).expanduser().resolve()
+    cache = root / f"scale-{date}"
+    print(f"Wikipedia history {full}, sample directory {cache}", flush=True)
     if not full.is_file():
         if os.environ.get("ENWIKI_TRACE"):
             raise SystemExit(f"Missing explicit ENWIKI_TRACE {full}")
+        reuse_ranges(full)
         bench.generate("prepare_history.py", full)
     with full.open("rb") as f:
         header = f.readline().decode().strip()
     if not header.startswith(f"# enwiki {date} mediawiki_content_history SHA256SUMS="):
         raise SystemExit("Expected the complete dated English history TSV from enwiki_trace.py")
-    trace, stats = sample(full, root / f"scale-{date}")
+    trace, stats = sample(full, cache)
     if stats["full_live"] < 1_000_000:
         raise SystemExit("Input appears to be a subset, not a full English snapshot")
     print(f"{stats['articles']:,} sampled articles out of {stats['full_live']:,} live, "
