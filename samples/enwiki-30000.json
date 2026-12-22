@@ -1,0 +1,140 @@
+{
+  "snapshot": "enwiki-2026-12-01",
+  "articles": 30000,
+  "base_articles": 5632,
+  "base_sha256": "192e53ad2b8c36976e9cfd3bbd43ae156d0b027f219a3a3897733792efc9d301",
+  "sources": [
+    {
+      "first": 53173939,
+      "last": 53208406,
+      "bytes": 258101937,
+      "sha256": "75e0300ebebb0e06ec57d72a819b6f8eb0821252e1bfb1198dbc71bb07def60a"
+    },
+    {
+      "first": 52768064,
+      "last": 52801574,
+      "bytes": 271931408,
+      "sha256": "bf37484ed060dad6bf1ff6f1e7f689753c09862dd4fc2aa7342ac18f766e1a44"
+    },
+    {
+      "first": 74658081,
+      "last": 74698765,
+      "bytes": 286043792,
+      "sha256": "396bd83e974d6a5707b765dd21adced0f311a4982e3363e07d55f4599b2a062e"
+    },
+    {
+      "first": 36059374,
+      "last": 36091533,
+      "bytes": 309802362,
+      "sha256": "6c20bf8dfca9b42da5115a7c08902464b1a6756dee0b367b94264b55eef0041a"
+    },
+    {
+      "first": 33916887,
+      "last": 33952837,
+      "bytes": 339812043,
+      "sha256": "5655b465fc67830de1c583b75059c8542016a8d059a23d0b721ab2764528ba76"
+    },
+    {
+      "first": 76682494,
+      "last": 76744342,
+      "bytes": 343055140,
+      "sha256": "8c32499f0fa7a7ea91851be4d09430ac09e64f49d48b070b80fbeef91027f38b"
+    },
+    {
+      "first": 34774421,
+      "last": 34806965,
+      "bytes": 351269562,
+      "sha256": "35be6c7f48ced6828ee7fa3a3e2532745bc437a153c2b8fe0d7c82fd1a88161a"
+    },
+    {
+      "first": 42486483,
+      "last": 42521106,
+      "bytes": 362134862,
+      "sha256": "478ce9c5ef29e8d30dde968e7fb5a094339ba90b789a1bb3880ab1ca89b39766"
+    },
+    {
+      "first": 60973491,
+      "last": 61008893,
+      "bytes": 365698448,
+      "sha256": "ef9acfbc73cb15ed59ee642a2308c032a2d9903aff2d726bf63b0aa62d46e6bb"
+    },
+    {
+      "first": 59638311,
+      "last": 59689744,
+      "bytes": 371853317,
+      "sha256": "e629a6a0544e36d4e270cbfb565582e208654fe6e65746eca06437886b375dfd"
+    },
+    {
+      "first": 69377074,
+      "last": 69407795,
+      "bytes": 373028447,
+      "sha256": "e740c538e66ac238f7fccde96893579045aefaf119ad8d89a34d011c2f5732c4"
+    },
+    {
+      "first": 44275961,
+      "last": 44318095,
+      "bytes": 373069523,
+      "sha256": "5e677cc3fa6c48382b661f2f9a1f6b25497a0fbcdcab4f0258ef79c3e785d30f"
+    },
+    {
+      "first": 39587781,
+      "last": 39626430,
+      "bytes": 391072061,
+      "sha256": "9e32e8b41068f958bbac76fba2cab90928a1688b049d5bfefdc5f1af0742b176"
+    },
+    {
+      "first": 48806085,
+      "last": 48857866,
+      "bytes": 393307967,
+      "sha256": "91bcb05572074afeba4b71167b965413acb62f0e89fe02059d587a4894723281"
+    },
+    {
+      "first": 73248112,
+      "last": 73295742,
+      "bytes": 393786161,
+      "sha256": "12ff0d2f61dc5d5e1b6dad64c13cd5f5911fd9d0e1814ac725b70eeb1872fb09"
+    },
+    {
+      "first": 39996989,
+      "last": 40029591,
+      "bytes": 396078277,
+      "sha256": "042f4ce6c7c37399e79ced6f57e1626a954f28012a82f74f07e4be34be070353"
+    },
+    {
+      "first": 29446151,
+      "last": 29487239,
+      "bytes": 397245300,
+      "sha256": "fa7f2b8f1eaa1003d57fa84eb81b20ea42014e9b4a2e24d542ba4dc15e6b9dd5"
+    },
+    {
+      "first": 38617735,
+      "last": 38659754,
+      "bytes": 403469176,
+      "sha256": "c17e6b5d4dc3113ee5cdaafdf086e088f04161aa5e67d01b20f0c600668a6920"
+    },
+    {
+      "first": 43683770,
+      "last": 43726789,
+      "bytes": 404169738,
+      "sha256": "c9ee5a9128f06f5d9aaaf8a169a8a06d0fd7095377551effe97dbb7cf2386266"
+    },
+    {
+      "first": 70600932,
+      "last": 70675266,
+      "bytes": 407051372,
+      "sha256": "b74c237aacaad31bc6138eef62044ee558d1acc5a8dd2874986bc7ceee80440b"
+    },
+    {
+      "first": 59689745,
+      "last": 59738111,
+      "bytes": 408414568,
+      "sha256": "22d91e45b281a81105eefb7b991448192fc180139bd5536e9dd6926d498d797d"
+    },
+    {
+      "first": 78119926,
+      "last": 78196346,
+      "bytes": 409054902,
+      "sha256": "e724293c539b0cc79047d8cb257170d1f4a19cb8a01482b590436b8d3093e0ce"
+    }
+  ]
+}
