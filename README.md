@@ -8,6 +8,15 @@ system on Enron and Wikipedia.
 
 ## Build and run
 
+For the [1% baseline followed by 24 hours on full English Wikipedia](EVALUATION.md#english-wikipedia-at-scale),
+run `ENWIKI_JOBS=8 ./run_scale.py auto` on the benchmark server.
+This imports the full public history once and uses 96 record workers by default.
+
+For the [30,000-article comparison](EVALUATION.md#30000-article-comparison),
+run `./run_30k.py prepare` first. Once the host is free, run
+`./run_30k.py auto`. It budgets 24 hours for the complete four-wave and
+one-server runs plus a timed prefix of the original walk.
+
 For a day on the 96-core benchmark host, use `./run_parallel.py auto`.
 On first use it downloads five English Wikipedia history ranges (823 MB)
 and generates the cached trace. Run `./run_parallel.py prepare` ahead of

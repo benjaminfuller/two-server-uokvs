@@ -109,6 +109,13 @@ fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec
     ] {
         d.0.insert(k.into(), v.to_string());
     }
+    if a.b("bounded-waves") {
+        // Separate DocMap repacks from ValMap rebuilds. Pending postings
+        // cannot outnumber log appends between scheduled rebuilds.
+        let period = a.u("val-every", 1_000_000);
+        assert!(period > 0);
+        d.0.insert("pend-cap".into(), period.to_string());
+    }
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let wl = workload(&d, &mut rng);
     let params = log_cfg(&d, &wl);
@@ -204,6 +211,20 @@ fn inputs(cfg: &mut Config, a: &Args, setup: Writes, raw: Vec<Writes>) -> (Vec<V
         cfg.mu = ((live as f64 / load).ceil() as usize)
             .max(64)
             .next_power_of_two();
+    }
+    if a.b("bounded-waves") {
+        // Reserve every public slot, including dummies, against the epoch
+        // budget. The live count is monotone after coalescing replacements.
+        cfg.mu = cfg.mu.max(65536).max(raw.len() * K).next_power_of_two();
+        assert!(cfg.mu <= 1 << 25, "outside the tabulated placement bounds");
+        let max_live = setup.len()
+            + raw
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|w| w.old.is_none())
+                .count();
+        assert!(max_live <= cfg.mu * 45 / 100 && raw.len() <= cfg.mu / K);
     }
     let (layout, owner) = cfg.layout();
     let mut used = HashSet::new();
@@ -328,6 +349,12 @@ struct Metrics {
     ands: u64,
     dabits: u64,
     edabits: u64,
+    setup_peak: usize,
+    buffer_peak: usize,
+    exhausted_peak: usize,
+    mark_peak: usize,
+    replacements: usize,
+    writes: usize,
 }
 
 pub fn run(args: &[String]) {
@@ -352,6 +379,11 @@ pub fn run(args: &[String]) {
                     | "naive-batches"
                     | "one-batches"
                     | "matched-out"
+                    | "plan-only"
+                    | "pilot-per-epoch"
+                    | "bounded-waves"
+                    | "wave-progress"
+                    | "val-every"
                     | "trace"
                     | "build-frac"
                     | "doc-spare"
@@ -408,6 +440,43 @@ pub fn run(args: &[String]) {
         variant.as_str(),
         "all" | "one-server" | "naive" | "waves"
     ));
+    if a.b("bounded-waves") {
+        assert!(
+            a.b("trace")
+                && !a.b("mu")
+                && a.f("load", 0.45) == 0.45
+                && cfg.t == 8
+                && K == 31
+                && S == 8
+                && crate::waves::Q == 56
+                && crate::waves::WAVES == 4,
+            "unexpected bounded placement parameters"
+        );
+    }
+    let mut wave_progress = a.0.get("wave-progress").map(|path| {
+        assert!(
+            variant == "waves" && a.b("bounded-waves") && a.u("batches", 0) == 0
+                && a.u("checks", 1) == 1 && cfg.schedule.rounds() == 14
+        );
+        let mut file = std::fs::File::create_new(path).expect("create new progress CSV");
+        writeln!(file,"epoch,mu,initial,batch,live,writes,kills,checked,write_rounds,setup_peak,buffer_peak,exhausted_peak,mark_peak,setup_s,write_s,read_s,elapsed_s").unwrap();
+        file
+    });
+    let clock = Instant::now();
+    let planning = a.b("plan-only");
+    let pilot = a.u("pilot-per-epoch", 0);
+    if planning || pilot > 0 {
+        assert!(
+            a.b("trace")
+                && variant == "all"
+                && a.u("batches", 0) == 0
+                && !a.b("matched-out")
+                && !a.b("one-batches")
+                && !a.b("naive-batches")
+                && !(planning && pilot > 0),
+            "use planning or per-epoch pilots on a complete three-way trace"
+        );
+    }
     // The one-server PIR backend keeps its existing pool. Restrict the
     // two-server pool to this evaluation, reusing it across rebuilds.
     let available = std::thread::available_parallelism().map_or(1, usize::from);
@@ -416,7 +485,7 @@ pub fn run(args: &[String]) {
         if cfg.full { available.min(96) } else { 1 },
     );
     assert!(threads > 0, "--record-threads must be positive");
-    let workers = (variant != "one-server").then(|| {
+    let workers = (!planning && variant != "one-server").then(|| {
         eprintln!("two-server record workers={threads} available={available}");
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -452,7 +521,46 @@ pub fn run(args: &[String]) {
     } else {
         Box::new(std::io::stdout())
     };
+    if planning {
+        writeln!(
+            out,
+            "epoch,mu,initial,batches,writes,kills,naive_prefix,naive_status"
+        )
+        .unwrap();
+        trace(&cfg, &a, 0, |epoch, base, changes| {
+            let mut epoch_cfg = cfg.clone();
+            epoch_cfg.seed ^= u64::from(epoch) << 32;
+            let (setup, batches) = inputs(&mut epoch_cfg, &a, base, changes);
+            let (prefix, status) = drivers::walk_prefix(&epoch_cfg, &setup, &batches);
+            let writes = batches.iter().flat_map(|b| &b.values).flatten().count();
+            let kills = batches
+                .iter()
+                .flat_map(|b| &b.ops)
+                .filter(|op| op.kill.is_some())
+                .count();
+            writeln!(
+                out,
+                "{epoch},{},{},{},{writes},{kills},{prefix},{status}",
+                epoch_cfg.mu,
+                setup.len(),
+                batches.len()
+            )
+            .unwrap();
+            out.flush().unwrap();
+            eprintln!(
+                "plan epoch={epoch} mu={} batches={} naive_prefix={prefix} naive_status={status}",
+                epoch_cfg.mu,
+                batches.len()
+            );
+        });
+        return;
+    }
     let header = "variant,status,workload,seed,mu,initial,live,batches,slots,writes,kills,s,t,kem,pir,payload_bytes,row_bytes,aux_rows,setup_s,write_s,probes,merges,write_rounds,owner_bytes,control_bytes,record_bytes,refreshes,refresh_s,kill_dpf_s,gc_inputs,gc_ands,gc_dealer_bytes,fp_triples,and64_triples,dabits,edabits,client_state_bytes,hint_delta_bytes,checked,read_rounds,read_up_bytes,read_down_bytes,read_server_s,read_s,epoch,wave_rounds_per_batch,field_dealer_bytes,record_threads";
+    let header = if a.b("bounded-waves") {
+        format!("{header},setup_peak,buffer_peak,exhausted_peak,mark_peak")
+    } else {
+        header.to_owned()
+    };
     writeln!(out, "{header}").unwrap();
     if let Some(file) = &mut matched {
         writeln!(file, "{header}").unwrap();
@@ -462,7 +570,11 @@ pub fn run(args: &[String]) {
     let mut evaluate = |epoch: u32, base: Writes, changes: Vec<Writes>| {
         let mut cfg = cfg.clone();
         cfg.seed ^= u64::from(epoch) << 32;
-        let (setup, batches) = inputs(&mut cfg, &a, base, changes);
+        let (setup, mut batches) = inputs(&mut cfg, &a, base, changes);
+        if pilot > 0 {
+            // Truncate only after full-epoch sizing and query selection.
+            batches.truncate(pilot);
+        }
         // Size the table from the whole epoch, including any suffix skipped
         // by the slower baselines. All variants reuse the same input objects.
         let common_len = common.saturating_sub(completed).min(batches.len());
@@ -481,6 +593,31 @@ pub fn run(args: &[String]) {
             let start = Instant::now();
             let mut checkpoint = None;
             let mut progress = |done: usize, current: &Metrics| {
+                if let Some(file) = wave_progress.as_mut() {
+                    let m = current;
+                    assert!(done > 0 && m.checked == done && m.rounds == 14 * done);
+                    writeln!(
+                        file,
+                        "{epoch},{},{},{done},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        cfg.mu,
+                        setup.len(),
+                        batches[done - 1].live,
+                        m.writes,
+                        m.replacements,
+                        m.checked,
+                        m.rounds,
+                        m.setup_peak,
+                        m.buffer_peak,
+                        m.exhausted_peak,
+                        m.mark_peak,
+                        m.setup,
+                        m.write,
+                        m.read,
+                        clock.elapsed().as_secs_f64()
+                    )
+                    .unwrap();
+                    file.flush().unwrap();
+                }
                 if done > 0 && done == common_len {
                     checkpoint = Some(current.clone());
                 }
@@ -521,7 +658,7 @@ pub fn run(args: &[String]) {
                     .flat_map(|b| &b.ops)
                     .filter(|op| op.kill.is_some())
                     .count();
-                let fields = vec![
+                let mut fields = vec![
                     name.to_string(),
                     status.into(),
                     if a.b("trace") {
@@ -583,6 +720,17 @@ pub fn run(args: &[String]) {
                         threads.to_string()
                     },
                 ];
+                if a.b("bounded-waves") {
+                    fields.extend(
+                        [m.setup_peak, m.buffer_peak, m.exhausted_peak, m.mark_peak].map(|n| {
+                            if name == "waves" {
+                                n.to_string()
+                            } else {
+                                String::new()
+                            }
+                        }),
+                    );
+                }
                 fields.join(",")
             };
             verified += m.checked;

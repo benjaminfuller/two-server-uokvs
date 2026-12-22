@@ -117,17 +117,11 @@ fn initial(
     Vault::new(cfg.mu, cfg.bytes, cfg.full, extra, initial, rng)
 }
 
-pub(super) fn naive(
+fn walk_setup(
     cfg: &Config,
     setup: &[Value],
-    batches: &[Batch],
-    m: &mut Metrics,
-    start: Instant,
-    progress: &mut (impl FnMut(usize, &Metrics) + Send),
-) -> Result {
-    let mut rng = StdRng::seed_from_u64(cfg.seed ^ 4);
+) -> std::result::Result<(WCfg, RefTable, StdRng), &'static str> {
     let mut coins = StdRng::seed_from_u64(cfg.seed ^ 1);
-    let mut kills = StdRng::seed_from_u64(cfg.seed ^ 2);
     let cf = WCfg {
         mu: cfg.mu,
         s: S,
@@ -149,6 +143,54 @@ pub(super) fn naive(
             return Err("setup-overflow");
         }
     }
+    Ok((cf, r, coins))
+}
+
+// Use the same seeded control choices as the encrypted walk. Report an
+// overflow explicitly, even when the eventual timed run stops before it.
+pub(super) fn walk_prefix(
+    cfg: &Config,
+    setup: &[Value],
+    batches: &[Batch],
+) -> (usize, &'static str) {
+    let (cf, mut r, mut coins) = match walk_setup(cfg, setup) {
+        Ok(parts) => parts,
+        Err(reason) => return (0, reason),
+    };
+    for (i, batch) in batches.iter().enumerate() {
+        for op in &batch.ops {
+            r.op(op, &Coins::draw(&cf, &mut coins));
+            if r.ring_overflow > 0 {
+                return (i, "ring-overflow");
+            }
+            if r.mark_overflow > 0 {
+                return (i, "mark-overflow");
+            }
+            if r.ops.is_multiple_of(cf.ring_b) {
+                r.merge(&MergeCoins::draw(&cf, &mut coins));
+                if r.stash_overflow > 0 {
+                    return (i, "stash-overflow");
+                }
+                if r.mark_overflow > 0 {
+                    return (i, "mark-overflow");
+                }
+            }
+        }
+    }
+    (batches.len(), "ok")
+}
+
+pub(super) fn naive(
+    cfg: &Config,
+    setup: &[Value],
+    batches: &[Batch],
+    m: &mut Metrics,
+    start: Instant,
+    progress: &mut (impl FnMut(usize, &Metrics) + Send),
+) -> Result {
+    let mut rng = StdRng::seed_from_u64(cfg.seed ^ 4);
+    let mut kills = StdRng::seed_from_u64(cfg.seed ^ 2);
+    let (cf, mut r, mut coins) = walk_setup(cfg, setup)?;
     let mut sh = SharedTable::from_ref(&r, cfg.seed ^ 3);
     let mut vault = initial(
         cfg,
@@ -250,6 +292,8 @@ pub(super) fn waves(
     for chunk in setup.chunks(K) {
         reference.batch(&chunk.iter().map(fill).collect::<Vec<_>>(), &mut rng)?;
     }
+    m.setup_peak = reference.peak;
+    reference.peak = 0;
     let mut ctrl = wave::Controller::new(&reference, cfg.t, cfg.schedule, &mut rng);
     let mut records = StdRng::seed_from_u64(cfg.seed ^ 4);
     let mut reader = StdRng::seed_from_u64(cfg.seed ^ 622);
@@ -265,7 +309,6 @@ pub(super) fn waves(
     m.aux = Q;
     m.setup = start.elapsed().as_secs_f64();
     for (done, batch) in batches.iter().enumerate() {
-        progress(done, m);
         let now = Instant::now();
         let plan = ctrl.batch(&batch.ops, &mut reference, &mut rng)?;
         m.probes += PROBES;
@@ -310,6 +353,12 @@ pub(super) fn waves(
         if !batch.queries.is_empty() {
             vault.search(&batch.queries.iter().collect::<Vec<_>>(), m, &mut reader);
         }
+        m.buffer_peak = reference.peak;
+        m.mark_peak = reference.mark_peak;
+        m.exhausted_peak = m.exhausted_peak.max(reference.exhausted());
+        m.writes += batch.values.iter().flatten().count();
+        m.replacements += batch.ops.iter().filter(|op| op.kill.is_some()).count();
+        progress(done + 1, m);
     }
     Ok(())
 }

@@ -17,6 +17,10 @@ pub struct Table {
     // Exact mark lists, with the same per-field limit as the 2PC walk.
     marks: HashMap<usize, [Vec<u64>; S]>,
     pub peak: usize,
+    /// Largest attempted mark count for any one candidate field.
+    pub mark_peak: usize,
+    /// Live lanes with no candidates left in the batch that failed.
+    pub exhausted_on_overflow: usize,
 }
 
 impl Table {
@@ -26,6 +30,8 @@ impl Table {
             pending: vec![],
             marks: HashMap::new(),
             peak: 0,
+            mark_peak: 0,
+            exhausted_on_overflow: 0,
         }
     }
 
@@ -89,6 +95,7 @@ impl Table {
             }
             for (j, &p) in cand.iter().enumerate() {
                 let field = &mut self.marks.entry(p as usize).or_default()[j];
+                self.mark_peak = self.mark_peak.max(field.len() + 1);
                 if field.len() == t {
                     return Err("mark-overflow");
                 }
@@ -114,6 +121,7 @@ impl Table {
         lanes.retain(|x| x.real);
         self.peak = self.peak.max(lanes.len());
         if lanes.len() > Q {
+            self.exhausted_on_overflow = lanes.iter().filter(|x| x.used.count_ones() as usize == S).count();
             return Err("buffer-overflow");
         }
         self.pending = lanes;
@@ -123,6 +131,11 @@ impl Table {
     pub fn contains(&self, cand: &[u64], tag: u64) -> bool {
         let matches = |x: &PItem| x.real && x.tag == tag;
         self.pending.iter().any(matches) || cand.iter().any(|&p| matches(&self.buckets[p as usize]))
+    }
+
+    /// Pending versions which cannot attempt another candidate.
+    pub fn exhausted(&self) -> usize {
+        self.pending.iter().filter(|x| x.real && x.used.count_ones() as usize == S).count()
     }
 }
 
@@ -272,6 +285,7 @@ mod tests {
         let mut t = Table::new(1);
         t.buckets[0] = item(1, 8);
         t.pending = (2..2 + Q as u64).map(|tag| item(tag, 8)).collect();
+        assert_eq!(t.exhausted(), Q);
         let op = OpIn {
             insert: Some((vec![0; S], 100)),
             ..OpIn::default()
@@ -280,5 +294,16 @@ mod tests {
             t.batch(&[op], &mut StdRng::seed_from_u64(0)),
             Err("buffer-overflow")
         );
+        assert_eq!(t.exhausted_on_overflow, Q);
+    }
+
+    #[test]
+    fn mark_peak_includes_failed_attempt() {
+        let mut t = Table::new(1);
+        let ops: Vec<_> = (1..=9)
+            .map(|tag| OpIn { kill: Some((vec![0; S], tag)), ..OpIn::default() })
+            .collect();
+        assert_eq!(t.batch(&ops, &mut StdRng::seed_from_u64(1)), Err("mark-overflow"));
+        assert_eq!(t.mark_peak, 9);
     }
 }

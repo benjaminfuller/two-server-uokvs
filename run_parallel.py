@@ -28,6 +28,11 @@ def ensure_trace():
     if target.is_file():
         return target
 
+    generate("rebuild_enwiki_parallel.py")
+    return target
+
+
+def generate(script, *options):
     data = ROOT.parent / "updatable-okvs" / "data"
     if not (data / "enwiki_trace.py").is_file():
         raise SystemExit(f"Missing {data / 'enwiki_trace.py'}. Check out the matching updatable-okvs sibling.")
@@ -44,8 +49,7 @@ def ensure_trace():
         python = interpreter
         if not has_tokenizer(python):
             subprocess.run([python, "-m", "pip", "install", "-r", data / "requirements.txt"], check=True)
-    subprocess.run([python, "-B", SAMPLES / "rebuild_enwiki_parallel.py"], check=True)
-    return target
+    subprocess.run([python, "-B", SAMPLES / script, *options], check=True)
 
 
 def extract(out, manifest):
@@ -97,7 +101,7 @@ def totals(spec):
     return sum(e["batches"] for e in spec["epochs"])
 
 
-def validate(rows, spec, threads, pilot_mu, limits):
+def validate(rows, spec, threads, pilot_mu, limits, per_epoch=None):
     if any(r["variant"] not in VARIANTS for r in rows):
         raise ValueError("unexpected variant")
     for variant in VARIANTS:
@@ -106,7 +110,9 @@ def validate(rows, spec, threads, pilot_mu, limits):
         for i, r in enumerate(group):
             epoch = spec["epochs"][i]
             count = min(remaining, epoch["batches"])
-            if (not count or int(r["epoch"]) != epoch["epoch"] or int(r["batches"]) != count
+            if per_epoch is not None:
+                count = min(count, per_epoch)
+            if (not remaining or int(r["epoch"]) != epoch["epoch"] or int(r["batches"]) != count
                     or int(r["mu"]) != (pilot_mu or epoch["mu"]) or int(r["initial"]) != epoch["initial"]):
                 raise ValueError(f"unexpected workload for {variant} in epoch {i}")
             if (r["status"] != "ok" or int(r["checked"]) != count or int(r["read_rounds"]) != count
@@ -123,20 +129,20 @@ def validate(rows, spec, threads, pilot_mu, limits):
             raise ValueError(f"incomplete replay for {variant}")
 
 
-def run(binary, trace, spec, threads, out, pilot_mu=None, limits=None):
-    stem = f"pilot-{pilot_mu}" if pilot_mu else "comparison"
-    csv_path = out / f"{stem}.csv"
+def evaluation_command(binary, trace, threads, csv_path, batches=0, *, bounded=False, doc_spare="32"):
     cmd = [str(binary), "evaluate", "--variant", "all", "--seed", "1", "--trace", str(trace),
-           "--build-frac", "0.8", "--batches", str(PILOT if pilot_mu else 0), "--max-events", "0",
-           "--b", "100", "--theta", "1", "--doc-spare", "32", "--kem", "class-group",
+           "--build-frac", "0.8", "--batches", str(batches), "--max-events", "0",
+           "--b", "1000" if bounded else "100", "--theta", "10" if bounded else "1",
+           "--doc-spare", doc_spare, "--kem", "class-group",
            "--bytes", "8157", "--pir", "frodo", "--checks", "1", "--one-s", "4",
            "--wave-rounds", "14", "--t", "8", "--load", "0.45", "--record-threads", str(threads),
            "--out", str(csv_path)]
-    if pilot_mu:
-        cmd.extend(["--mu", str(pilot_mu)])
-    else:
-        cmd.extend(["--naive-batches", str(limits["naive"]), "--one-batches", str(limits["one-server"]),
-                    "--matched-out", str(out / "matched.csv")])
+    if bounded:
+        cmd.append("--bounded-waves")
+    return cmd
+
+
+def execute(cmd, out, stem):
     start = time.monotonic()
     with (out / f"{stem}.log").open("w") as log:
         print(json.dumps(cmd), file=log, flush=True)
@@ -147,8 +153,21 @@ def run(binary, trace, spec, threads, out, pilot_mu=None, limits=None):
             if child.wait():
                 raise subprocess.CalledProcessError(child.returncode, cmd)
     elapsed = time.monotonic() - start
-    with csv_path.open() as f:
+    with (out / f"{stem}.csv").open() as f:
         rows = list(csv.DictReader(f))
+    return elapsed, rows
+
+
+def run(binary, trace, spec, threads, out, pilot_mu=None, limits=None, *, bounded=False):
+    stem = f"pilot-{pilot_mu}" if pilot_mu else "comparison"
+    csv_path = out / f"{stem}.csv"
+    cmd = evaluation_command(binary, trace, threads, csv_path, PILOT if pilot_mu else 0, bounded=bounded)
+    if pilot_mu:
+        cmd.extend(["--mu", str(pilot_mu)])
+    else:
+        cmd.extend(["--naive-batches", str(limits["naive"]), "--one-batches", str(limits["one-server"]),
+                    "--matched-out", str(out / "matched.csv")])
+    elapsed, rows = execute(cmd, out, stem)
     validate(rows, spec, threads, pilot_mu, limits)
     print(f"{stem} verified all three variants in {elapsed:.1f}s", flush=True)
     if pilot_mu:

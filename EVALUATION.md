@@ -17,6 +17,111 @@ measurement. One request includes the auxiliary records even for a direct
 hit. No response determines a second request. The one-server option
 `--one-s 8` makes the candidate counts equal.
 
+## English Wikipedia at scale
+
+Use the two sibling source trees in the server archive and the dependencies
+in [the build instructions](README.md#english-wikipedia-history).
+From `twoserver-impl` on the host with the large disk, run
+
+```sh
+ENWIKI_JOBS=8 ./run_scale.py auto
+```
+
+The default import is the December 2026 public English Wikipedia revision
+history. It checks compressed ranges against the dated SHA256SUMS, converts
+main-namespace revisions to posting deltas, and externally sorts them.
+Hidden text and deleted pages absent from public dumps are unavailable.
+Set `TRACES` to a large volume for ranges, sort scratch and the finished
+trace. Use `ENWIKI_TRACE` for an existing complete, dated importer TSV,
+or `ENWIKI_DUMP_DIR` for a local export. The import can require multiple
+terabytes of network traffic. Run `prepare` alone to prefetch or resume it.
+Run `baseline` or `continuous` separately to repeat only that experiment.
+Output goes to `$OUT_ROOT/enwiki-scale-<timestamp>` under `results` by default.
+
+1. **Three-way comparison.** Take the lowest SHA-256 ranks of
+   `enwiki/<page ID>` among final live documents, rounding 1% down. Keep
+   every event for those pages, including temporary removals. The original
+   2PC walk, one-server BFS with FrodoPIR, and four-wave method see matched
+   updates and queries. A clear preflight and encrypted pilots choose the
+   original walk prefix, targeting 24 hours with a 20% reserve. The target
+   is soft. If the two complete methods alone consume the budget, still
+   run them and up to 100 matched walk batches. Use `--baseline-hours`
+   or `--naive-batches` to adjust planning. Compare `baseline/matched.csv`
+   for equal prefixes and `baseline/comparison.csv` for total work.
+2. **Full history.** Run only the 14-round four-wave method. Its separate
+   24-hour wall clock starts when launching the evaluator, including trace
+   scans, setup, scheduled rebuilds, writes and reads. Use `--hours` to
+   change it. The evaluator flushes `continuous/verified.csv` after each
+   checked batch. A timeout counts only the consecutive complete prefix.
+   No verified batch means no throughput result. Placement and read failures
+   propagate. `continuous/summary.json` records the verified totals and
+   per-epoch peaks. This is a measurement log, not a restart checkpoint.
+
+Each run splits its own chronologically sorted events once, 80% for setup
+and 20% for replay. Both use 8,157-byte payloads, threshold 10, 31 padded
+slots per 1,000 log appends, 8 candidates for each two-server method, and
+one checked ValMap lookup per batch. Appends, edits, real writes and
+replacements are distinct counts. A partial final batch is excluded.
+The runs measure ValMap operations locally, without DocMap PIR or network
+delay. DocMap repacks preserve pending postings. Public ValMap rebuilds
+occur every million appends on the sample and every ten million on the
+full trace. See [the placement bound](WAVE_BOUND.md) for the assumptions
+behind `bounds.json` and the separate observed peaks in each report.
+
+## 30,000-article comparison
+
+Run from `twoserver-impl` with the matching `../updatable-okvs` checkout.
+Use the build dependencies below. The preparation step can run at low
+priority during another benchmark, though it still uses CPU, disk and network.
+
+```sh
+ENWIKI_JOBS=1 nice -n 15 ./run_30k.py prepare
+```
+
+Wait for preparation and the previous benchmark to finish before starting
+the timed run. The default uses 96 workers and a 24-hour wall-clock limit.
+
+```sh
+./run_30k.py auto
+```
+
+Use `./run_30k.py estimate` for calibration alone. Each invocation of
+`auto` recalibrates. Use `--naive-batches 1000` to impose an additional
+ceiling on the original walk. The runner accepts `--hours` and `--threads`.
+If the trace is missing, preparation is included in the clock for `auto`
+or `estimate`. Running `prepare` separately keeps it outside that budget.
+
+The [input recipe](samples/README.md#extending-to-30000-articles) retains
+the original 5,632 histories. After global chronological sorting, the first
+80% of events become the base and the remaining 20% are replayed. The
+parameters match the smaller comparison, including 100 appends per interval,
+31 slots, 8,157-byte values, one checked read per batch, seed 1 and 14 rounds
+per four-wave batch. A batch can contain multiple writes or padding.
+
+The results directory is `results/enwiki-30000-*` or a new directory under
+`OUT_ROOT`. Use these files to interpret the run.
+
+* `history.json` records the trace digest, event counts and added page ranges.
+* `workload.csv` records the exact batch counts and table sizes for each
+  epoch. The `--plan-only` pass also runs the seeded plaintext reference for
+  the naive walk. If it overflows, the report retains the failure reason and
+  number of complete batches before it. A shortened run does not establish
+  that the walk would succeed for the full trace.
+* `pilot.csv` measures the first eight batches of **each** epoch, or all
+  batches in shorter epochs. The evaluator sizes the tables from the full
+  epoch before applying `--pilot-per-epoch`.
+* `plan.json` records the measured rates and chosen lengths. The runner
+  deducts elapsed time, reserves 20% of what remains and charges all setup
+  costs. It budgets the complete one-server and four-wave runs first. It
+  allocates the remaining time to a contiguous naive prefix across epochs,
+  stopping before any observed walk overflow. If even one shared batch
+  cannot fit alongside both full runs, it stops after calibration.
+* `comparison.csv` contains each method's actual coverage. Compare times
+  and bytes on the identical prefix in `matched.csv`. A successful run
+  verifies batch counts, reads and the four-wave round count. If the wall
+  clock expires the runner stops its own process group with exit code 124.
+  Treat any results from that interrupted run as incomplete.
+
 ## Parallel evaluation
 
 Use the matching sibling checkout and the build dependencies below.

@@ -65,6 +65,47 @@ The small run above peaked at four pending items. With
 29 and all 786,432 live versions were found. These are single-seed checks.
 They give no bound on failure probability.
 
+## Rebuild-free Wikipedia replay
+
+The [wave_horizon example](mkse2/examples/wave_horizon.rs) replays a
+chronological TSV with the four-wave placement reference. It retains
+actual chunk versions, replacement targets, shuffled slot order and
+padding. The workload seed stays at 1. Placement seeds change the
+candidate hashes, tags and padding coins. No edits are repeated.
+
+```sh
+export RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-cpu=native'
+cargo build --release --locked -p mkse2 --example wave_horizon
+driver=target/release/examples/wave_horizon
+trace=results/enwiki-parallel-20261221-064037/enwiki-5632.tsv
+"$driver" --trace "$trace" --loads 45,50,55,60,65,70,75,76,77,78,79,80,85,90 --mu 65536 > base.csv
+"$driver" --trace "$trace" --build-frac 0 --loads 45,55,60,65,70,71,72,73,74,75,77,80,85,90 > full-history.csv
+"$driver" --trace "$trace" --build-frac 0 --b 50 --loads 55,60,65,70,72,75 > frequent.csv
+"$driver" --trace "$trace" --b 1000 --theta 10 --mu 65536 > threshold10.csv
+```
+
+Use the path to the extracted TSV from your run. The defaults are
+18 seeds, an 80% base, 100 appends per batch and a flush threshold of 1.
+Both runs with `--build-frac 0` start empty. The load targets express
+the ratio of final live chunks to buckets as percentages.
+Each percentage sets the table size by rounding up the required number
+of buckets, with no power-of-two padding. The optional `--mu` adds a
+specific table size. The load grows during replay. Use `--counts-only`
+with the same workload options for cumulative writes and live chunks by
+batch. `--seeds` sets the number of placement trials. Use
+`RAYON_NUM_THREADS` to limit concurrent trials and memory.
+
+The experiment disables scheduled ValMap rebuilds, permits DocMap repacks
+and measures the pending postings needed in snapshots. The pending log
+can grow, especially with a larger flush threshold. This experiment
+measures placement only and excludes encryption, PIR, and network costs.
+The model stops at the first failure. Only fully completed batches count
+toward `complete_writes`, which excludes setup and dummy slots.
+`replay_peak` and `mark_peak` include the failing attempt.
+`exhausted_peak` counts pending versions that have tried all eight
+candidates, measured after successful batches. Every complete run checks
+all final live versions. Completion establishes only the observed duration.
+
 ## Executed online depth
 
 [The four-wave evaluator](mkse2/src/eval/wave.rs) defaults to **14 online

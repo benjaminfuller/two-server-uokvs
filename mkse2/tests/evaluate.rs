@@ -218,3 +218,55 @@ fn capped_baselines_report_the_common_prefix() {
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn preflight_and_epoch_pilot_use_the_same_rebuilds_as_full_replay() {
+    let file = std::env::temp_dir().join(format!("mkse2-plan-{}.tsv", std::process::id()));
+    let mut text = String::from("1\tins\t1\t0\t100\ta\t\n");
+    for t in 2..=8 {
+        text.push_str(&format!("{t}\tedit\t1\t0\t100\t\t\n"));
+    }
+    text.push_str("9\tedit\t1\t0\t102400\tb\t\n10\tedit\t1\t0\t102400\tc\t\n");
+    fs::write(&file, text).unwrap();
+    let args = ["--trace", file.to_str().unwrap(), "--b", "4"];
+    let plan = Command::new(env!("CARGO_BIN_EXE_mkse2"))
+        .args([
+            "evaluate",
+            "--plan-only",
+            "--kem",
+            "scalar",
+            "--bytes",
+            "125",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let csv = String::from_utf8(plan.stdout).unwrap();
+    let planned: Vec<Vec<_>> = csv
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').collect())
+        .collect();
+    let (full, _) = rows(&args);
+    let mut pilot_args = args.to_vec();
+    pilot_args.extend(["--pilot-per-epoch", "1"]);
+    let (pilot, _) = rows(&pilot_args);
+    assert_eq!((planned.len(), full.len(), pilot.len()), (2, 6, 6));
+    for (i, (actual, first)) in full.iter().zip(&pilot).enumerate() {
+        let planned = &planned[i / 3];
+        assert_eq!(planned[7], "ok");
+        for (k, col) in [44, 4, 5, 7, 9, 10, 7].iter().enumerate() {
+            assert_eq!(planned[k], actual[*col]);
+        }
+        assert_eq!(first[7], "1");
+        for col in [0, 3, 4, 5, 44] {
+            assert_eq!(first[col], actual[col]);
+        }
+    }
+    fs::remove_file(file).unwrap();
+}

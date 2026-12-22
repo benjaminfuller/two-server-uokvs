@@ -107,3 +107,29 @@ digest of `enwiki/<decimal page ID>`. Concatenate the five lists and take
 the first 5,632 articles. Sort their events by time, page ID, then revision
 sequence and serialize as in the 64-page example without headers. The
 manifest hashes the uncompressed data, including final line breaks.
+
+## Extending to 30,000 articles
+
+`./run_30k.py prepare` reuses the 5,632-article cache or builds it if
+missing. It then takes another 24,368 whole indexed articles from disjoint
+ranges in `enwiki-30000.json`, using the same snapshot, final-state
+filter and within-range SHA-256 ordering. The additional ranges were
+chosen for small download size among ranges spanning more than 30,000
+page IDs and starting between 29 and 79 million. The generator stops
+after the group of ranges containing the last selected article. It checks
+the exact distinct article count and performs one stable global sort by
+timestamp and numeric page ID. The resulting 80% cutoff can differ from
+the cutoff for the 5,632-article run.
+
+The 22 candidate ranges total at most 8.01 GB of compressed XML for a
+single pass, plus 823.5 MB if the original cache is absent. The actual
+download depends on how many ranges are required. The generator verifies
+each XML file against the pinned SHA-256 digest and removes it after
+conversion. Set `ENWIKI_DUMP_DIR` to use local files instead. With the
+default two jobs, up to two additional ranges are processed concurrently.
+
+The sorted TSV, provenance and reusable converted ranges are stored under
+`traces/enwiki-30000/` in a directory keyed by the recipe digest. Rerun
+`prepare` after an interruption to reuse completed ranges. The runner
+checks the cached trace digest before benchmarking. Generated data and
+results stay out of Git.
