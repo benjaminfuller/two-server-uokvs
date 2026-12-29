@@ -1,3 +1,4 @@
+#![feature(portable_simd)]
 //! The full two-server design, implemented: the 2PC random walk with kill
 //! marks, productive padding and the landing ring (`walk`), the record
 //! shuffle that applies a walk to the replicated ciphertexts (`apply`), and

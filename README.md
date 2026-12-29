@@ -8,13 +8,18 @@ system on Enron and Wikipedia.
 
 ## Build and run
 
+For the [read-only ValMap comparison](READS.md) on both cached traces,
+run `./run_reads.py --dataset both`. It checks all three layouts on the 1%
+sample and four waves on full English Wikipedia without replaying updates.
+Use `--after /path/to/continuous` to wait for a running scale test.
+
 For the [1% baseline followed by 24 hours on full English Wikipedia](EVALUATION.md#english-wikipedia-at-scale),
-run `ENWIKI_JOBS=8 ./run_scale.py auto` on the benchmark server.
+run `./resume_enwiki.sh` on the benchmark server. It defaults to 7z,
+48 conversion workers and one concurrent transfer.
 This imports the full public history into `~/two-server-uokvs/data-store`
 and uses 96 record workers by default. Set `TRACES` to override the location.
 The full importer downloads one shard at a time across all conversion
-workers. If Wikimedia sends a 429, the entire pool waits before starting
-another download. Restart from the same directory to reuse finished ranges.
+workers. A 429 pauses the download queue while other conversions continue. Restart from the same directory to reuse finished ranges.
 
 For the [30,000-article comparison](EVALUATION.md#30000-article-comparison),
 run `./run_30k.py prepare` first. Once the host is free, run

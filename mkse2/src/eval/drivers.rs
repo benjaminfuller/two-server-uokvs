@@ -8,14 +8,13 @@ use mkse::pir_backend::Pir;
 
 type Result = std::result::Result<(), &'static str>;
 
-pub(super) fn one(
+type OneBase = (Table, Pir, Vec<u8>, StdRng, HashMap<u64, Key>);
+
+pub(super) fn one_setup(
     cfg: &Config,
     setup: &[Value],
-    batches: &[Batch],
     m: &mut Metrics,
-    start: Instant,
-    progress: &mut (impl FnMut(usize, &Metrics) + Send),
-) -> Result {
+) -> std::result::Result<OneBase, &'static str> {
     let (mut table, _) = cfg.layout();
     let mut rng = StdRng::seed_from_u64(cfg.seed ^ 314);
     let mut keys = HashMap::new();
@@ -30,9 +29,63 @@ pub(super) fn one(
         }
         keys.insert(v.tag, v.key.clone());
     }
-    let (mut pir, _) = Pir::new(&cfg.pir, &table.encrypt_all(&mut rng), m.row);
-    let mut stash = table.encrypt_stash(&mut rng);
+    let (pir, _) = Pir::new(&cfg.pir, &table.encrypt_all(&mut rng), m.row);
+    let stash = table.encrypt_stash(&mut rng);
     m.state = pir.client_state_bytes();
+    Ok((table, pir, stash, rng, keys))
+}
+
+pub(super) fn query_one(
+    cfg: &Config,
+    table: &Table,
+    pir: &mut Pir,
+    stash: &[u8],
+    queries: &[Value],
+    m: &mut Metrics,
+) {
+    let now = Instant::now();
+    let idx: Vec<_> = queries
+        .iter()
+        .flat_map(|v| table.candidates(&v.lk))
+        .collect();
+    let (cost, rows) = pir.query_batch_w(&idx, 8);
+    assert_eq!(idx.len(), rows.len());
+    m.up += cost.upload_bytes;
+    m.down += cost.download_bytes + stash.len();
+    m.server += cost.server_ms * 0.001;
+    m.read_rounds += 1;
+    m.party_s[0] += cost.server_ms * 0.001;
+    m.server_wall += cost.server_ms * 0.001;
+    let open = Instant::now();
+    for (v, candidates) in queries.iter().zip(rows.chunks_exact(cfg.one_s)) {
+        let mut found = false;
+        for slot in candidates
+            .iter()
+            .map(Vec::as_slice)
+            .chain(stash.chunks_exact(m.row))
+        {
+            if let Some((bytes, _, tomb)) = table.decrypt_slot(slot, &v.dk) {
+                assert!(!tomb);
+                assert_eq!(bytes, v.data);
+                found = true;
+            }
+        }
+        assert!(found, "missing version via one-server PIR");
+        m.checked += 1;
+    }
+    m.client_open += open.elapsed().as_secs_f64();
+    m.read += now.elapsed().as_secs_f64();
+}
+
+pub(super) fn one(
+    cfg: &Config,
+    setup: &[Value],
+    batches: &[Batch],
+    m: &mut Metrics,
+    start: Instant,
+    progress: &mut (impl FnMut(usize, &Metrics) + Send),
+) -> Result {
+    let (mut table, mut pir, mut stash, mut rng, mut keys) = one_setup(cfg, setup, m)?;
     m.setup = start.elapsed().as_secs_f64();
     for (done, batch) in batches.iter().enumerate() {
         progress(done, m);
@@ -64,35 +117,7 @@ pub(super) fn one(
         if batch.queries.is_empty() {
             continue;
         }
-        let now = Instant::now();
-        let idx: Vec<_> = batch
-            .queries
-            .iter()
-            .flat_map(|v| table.candidates(&v.lk))
-            .collect();
-        let (cost, rows) = pir.query_batch_w(&idx, 8);
-        assert_eq!(idx.len(), rows.len());
-        m.up += cost.upload_bytes;
-        m.down += cost.download_bytes + stash.len();
-        m.server += cost.server_ms * 0.001;
-        m.read_rounds += 1;
-        for (v, candidates) in batch.queries.iter().zip(rows.chunks_exact(cfg.one_s)) {
-            let mut found = false;
-            for slot in candidates
-                .iter()
-                .map(Vec::as_slice)
-                .chain(stash.chunks_exact(m.row))
-            {
-                if let Some((bytes, _, tomb)) = table.decrypt_slot(slot, &v.dk) {
-                    assert!(!tomb);
-                    assert_eq!(bytes, v.data);
-                    found = true;
-                }
-            }
-            assert!(found, "missing version via one-server PIR");
-            m.checked += 1;
-        }
-        m.read += now.elapsed().as_secs_f64();
+        query_one(cfg, &table, &mut pir, &stash, &batch.queries, m);
     }
     Ok(())
 }
@@ -180,6 +205,59 @@ pub(super) fn walk_prefix(
     (batches.len(), "ok")
 }
 
+fn walk_vault(cfg: &Config, setup: &[Value], cf: &WCfg, r: &RefTable, rng: &mut StdRng) -> Vault {
+    let mut vault = initial(
+        cfg,
+        setup,
+        r.bk.iter().chain(&r.stash).chain(&r.ring).cloned(),
+        cf.ring_b,
+        rng,
+    );
+    vault.ring = vault.buffer.split_off(cf.sigma);
+    vault
+}
+
+fn wave_setup(
+    cfg: &Config,
+    setup: &[Value],
+    rng: &mut StdRng,
+) -> std::result::Result<waves::Table, &'static str> {
+    let mut reference = waves::Table::new(cfg.mu);
+    for chunk in setup.chunks(K) {
+        reference.batch(&chunk.iter().map(fill).collect::<Vec<_>>(), rng)?;
+    }
+    Ok(reference)
+}
+
+fn wave_vault(
+    cfg: &Config,
+    setup: &[Value],
+    reference: &waves::Table,
+    records: &mut StdRng,
+) -> Vault {
+    let rows = reference
+        .buckets
+        .iter()
+        .chain(&reference.pending)
+        .cloned()
+        .chain(std::iter::repeat_with(|| PItem::dummy(S, 0)))
+        .take(cfg.mu + Q);
+    initial(cfg, setup, rows, 0, records)
+}
+
+// Static encrypted layouts only. No online controller, updates or replay.
+pub(super) fn static_vault(cfg: &Config, setup: &[Value], naive: bool) -> Vault {
+    let mut records = StdRng::seed_from_u64(cfg.seed ^ 4);
+    if naive {
+        let (cf, table, _) = walk_setup(cfg, setup).expect("walk setup");
+        walk_vault(cfg, setup, &cf, &table, &mut records)
+    } else {
+        let reference =
+            wave_setup(cfg, setup, &mut StdRng::seed_from_u64(cfg.seed ^ 6)).expect("waves setup");
+        wave_vault(cfg, setup, &reference, &mut records)
+    }
+}
+
 pub(super) fn naive(
     cfg: &Config,
     setup: &[Value],
@@ -192,14 +270,7 @@ pub(super) fn naive(
     let mut kills = StdRng::seed_from_u64(cfg.seed ^ 2);
     let (cf, mut r, mut coins) = walk_setup(cfg, setup)?;
     let mut sh = SharedTable::from_ref(&r, cfg.seed ^ 3);
-    let mut vault = initial(
-        cfg,
-        setup,
-        r.bk.iter().chain(&r.stash).chain(&r.ring).cloned(),
-        cf.ring_b,
-        &mut rng,
-    );
-    vault.ring = vault.buffer.split_off(cf.sigma);
+    let mut vault = walk_vault(cfg, setup, &cf, &r, &mut rng);
     let mut reader = StdRng::seed_from_u64(cfg.seed ^ 622);
     m.row = vault.db.l;
     m.aux = cf.sigma + cf.ring_b;
@@ -288,23 +359,13 @@ pub(super) fn waves(
     progress: &mut (impl FnMut(usize, &Metrics) + Send),
 ) -> Result {
     let mut rng = StdRng::seed_from_u64(cfg.seed ^ 6);
-    let mut reference = waves::Table::new(cfg.mu);
-    for chunk in setup.chunks(K) {
-        reference.batch(&chunk.iter().map(fill).collect::<Vec<_>>(), &mut rng)?;
-    }
+    let mut reference = wave_setup(cfg, setup, &mut rng)?;
     m.setup_peak = reference.peak;
     reference.peak = 0;
     let mut ctrl = wave::Controller::new(&reference, cfg.t, cfg.schedule, &mut rng);
     let mut records = StdRng::seed_from_u64(cfg.seed ^ 4);
     let mut reader = StdRng::seed_from_u64(cfg.seed ^ 622);
-    let rows = reference
-        .buckets
-        .iter()
-        .chain(&reference.pending)
-        .cloned()
-        .chain(std::iter::repeat_with(|| PItem::dummy(S, 0)))
-        .take(cfg.mu + Q);
-    let mut vault = initial(cfg, setup, rows, 0, &mut records);
+    let mut vault = wave_vault(cfg, setup, &reference, &mut records);
     m.row = vault.db.l;
     m.aux = Q;
     m.setup = start.elapsed().as_secs_f64();

@@ -5,7 +5,7 @@ use super::kem::{self, LOCAL};
 use super::{Metrics, Value};
 use crate::{
     apply::Gens,
-    reads::{Db, read_multi},
+    reads::{Db, Mode, read_mode},
 };
 use bench::dpf;
 use curve25519_dalek::{
@@ -165,13 +165,19 @@ impl Codec {
         &self,
         row: &[u8],
         dk: &[u8; 32],
+        #[cfg(feature = "class-group")] kem_work: &mut f64,
         #[cfg(feature = "class-group")] sk: Option<&[u8]>,
     ) -> Option<Vec<u8>> {
         let (header, body) = row.split_at(self.prefix);
         let debug = || Scalar::from_bytes_mod_order(header.try_into().unwrap());
         #[cfg(feature = "class-group")]
         let s = match sk {
-            Some(key) => LOCAL.with(|k| k.open(header, key))?,
+            Some(key) => {
+                let now = Instant::now();
+                let recovered = LOCAL.with(|k| k.open(header, key));
+                *kem_work += now.elapsed().as_secs_f64();
+                recovered?
+            }
             None => debug(),
         };
         #[cfg(not(feature = "class-group"))]
@@ -221,6 +227,9 @@ impl Vault {
                     rest.push(row);
                 }
                 index += 1;
+            }
+            if index % (1 << 20) == 0 && index <= mu {
+                eprintln!("encrypted {index}/{mu} table rows");
             }
         }
         assert!(index >= mu);
@@ -279,15 +288,29 @@ impl Vault {
             .collect()
     }
 
+    pub(super) fn aux_rows(&self) -> usize {
+        self.buffer.len() + self.pads.len()
+    }
+
     // The visible stash plus padded ring travels once alongside the entire
     // candidate vector. No dependent query follows the trial decryptions.
     pub fn search(&self, queries: &[&Value], m: &mut Metrics, rng: &mut StdRng) {
+        self.search_mode(queries, m, rng, Mode::Concurrent);
+    }
+
+    pub(super) fn search_mode(
+        &self,
+        queries: &[&Value],
+        m: &mut Metrics,
+        rng: &mut StdRng,
+        mode: Mode,
+    ) {
         let start = Instant::now();
         let idx: Vec<_> = queries
             .iter()
             .flat_map(|v| v.pos.iter().map(|&i| i as usize))
             .collect();
-        let (rows, cost) = read_multi(&self.prg, &self.db, &idx, rng);
+        let (rows, cost) = read_mode(&self.prg, &self.db, &idx, rng, mode);
         let aux: Vec<_> = self
             .buffer
             .iter()
@@ -298,29 +321,45 @@ impl Vault {
         m.up += cost.up_bytes as usize;
         m.down += cost.down_bytes as usize + aux.len() * self.db.l;
         m.server += cost.server_s;
+        m.server_wall += cost.pair_wall_s;
+        for (t, dt) in m.party_s.iter_mut().zip(cost.party_s) {
+            *t += dt;
+        }
         m.read_rounds += cost.rounds as usize;
         for (v, group) in queries.iter().zip(rows.chunks_exact(crate::waves::S)) {
+            let derive = Instant::now();
             #[cfg(feature = "class-group")]
             let sk = (self.codec.prefix == kem::SIZE).then(|| LOCAL.with(|k| k.reader(&v.dk)));
+            m.reader_key += derive.elapsed().as_secs_f64();
+            let open = Instant::now();
             // Check every candidate and every auxiliary row even on a hit.
-            let hits: usize = group
+            let (hits, kem_work) = group
                 .par_iter()
                 .chain(aux.par_iter())
                 .map(|row| {
-                    if let Some(data) = self.codec.open(
+                    #[cfg(feature = "class-group")]
+                    let mut work = 0.0;
+                    #[cfg(not(feature = "class-group"))]
+                    let work = 0.0;
+                    let data = self.codec.open(
                         row,
                         &v.dk,
                         #[cfg(feature = "class-group")]
+                        &mut work,
+                        #[cfg(feature = "class-group")]
                         sk.as_deref(),
-                    ) {
+                    );
+                    if let Some(data) = data {
                         assert_eq!(data, v.data);
-                        1
+                        (1, work)
                     } else {
-                        0
+                        (0, work)
                     }
                 })
-                .sum();
+                .reduce(|| (0usize, 0.0), |(na, a), (nb, b)| (na + nb, a + b));
+            m.kem_work += kem_work;
             assert!(hits > 0, "missing version via DPF");
+            m.client_open += open.elapsed().as_secs_f64();
             m.checked += 1;
         }
         m.read += start.elapsed().as_secs_f64();
@@ -363,7 +402,7 @@ mod tests {
                 assert_eq!(m.refreshes, 8);
                 let key = LOCAL.with(|k| k.reader(&val.dk));
                 for (i, row) in shuffled.iter().enumerate() {
-                    let opened = vault.codec.open(row, &val.dk, Some(&key));
+                    let opened = vault.codec.open(row, &val.dk, &mut 0.0, Some(&key));
                     assert_eq!(opened, (i == 0 || i == 3).then(|| val.data.clone()));
                 }
                 assert_ne!(shuffled[0], shuffled[3]);

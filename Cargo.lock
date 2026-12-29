@@ -1263,6 +1263,7 @@ dependencies = [
  "bicycl-rs",
  "blake3",
  "curve25519-dalek",
+ "libc",
  "mkse",
  "rand 0.8.8",
  "rayon",

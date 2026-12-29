@@ -1,6 +1,7 @@
 //! Two-server DPF reads over replicated databases: one pass for many keys,
 //! and cuckoo batch codes for document retrieval.
 
+mod parallel;
 use bench::dpf;
 use rand::{rngs::StdRng, Rng};
 use std::time::Instant;
@@ -58,6 +59,8 @@ pub struct ReadCost {
     pub rows_scanned: usize,
     /// server time, mean of the two servers
     pub server_s: f64,
+    pub party_s: [f64; 2],
+    pub pair_wall_s: f64,
     pub up_bytes: u64,
     pub down_bytes: u64,
     /// rounds of a batch-code read (rows that did not fit go to another round)
@@ -68,19 +71,46 @@ pub struct ReadCost {
 /// single pass over the database. Returns the rows (checked against the
 /// database by the caller).
 pub fn read_multi(prg: &dpf::Prg, db: &Db, idx: &[usize], rng: &mut StdRng) -> (Vec<Vec<u8>>, ReadCost) {
+    read_mode(prg, db, idx, rng, Mode::Concurrent)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Serial,     // Former single-threaded scan, parties measured in sequence.
+    Isolated,   // Each party has the whole pool in turn.
+    Concurrent, // Two independent evaluations sharing a fixed pool.
+}
+
+pub(crate) fn read_mode(
+    prg: &dpf::Prg, db: &Db, idx: &[usize], rng: &mut StdRng, mode: Mode,
+) -> (Vec<Vec<u8>>, ReadCost) {
     let nb = db.nbits();
-    let (k0, k1): (Vec<dpf::Key>, Vec<dpf::Key>) = idx.iter().map(|&i| dpf::keygen(prg, i as u64, &[], nb, rng)).unzip();
-    let t = Instant::now();
-    let a0 = dpf::eval_read_multi(prg, &k0, &db.data, db.l);
-    let t0 = t.elapsed().as_secs_f64();
-    let t = Instant::now();
-    let a1 = dpf::eval_read_multi(prg, &k1, &db.data, db.l);
-    let t1 = t.elapsed().as_secs_f64();
+    let (k0, k1): (Vec<_>, Vec<_>) = idx.iter().map(|&i| {
+        assert!(i < db.rows);
+        dpf::keygen(prg, i as u64, &[], nb, rng)
+    }).unzip();
+    let eval = |keys: &[dpf::Key]| {
+        let start = Instant::now();
+        let answer = if mode == Mode::Serial {
+            dpf::eval_read_multi(prg, keys, &db.data, db.l)
+        } else {
+            parallel::answer(prg, keys, db)
+        };
+        (answer, start.elapsed().as_secs_f64())
+    };
+    let start = Instant::now();
+    let ((a0,t0), (a1,t1)) = match mode {
+        Mode::Concurrent => rayon::join(|| eval(&k0), || eval(&k1)),
+        _ => (eval(&k0), eval(&k1)),
+    };
+    let pair_wall_s = start.elapsed().as_secs_f64();
     let rows = a0.iter().zip(&a1).map(|(x, y)| x.iter().zip(y).map(|(p, q)| p ^ q).collect()).collect();
     let cost = ReadCost {
         keys: idx.len(),
         rows_scanned: db.rows,
         server_s: (t0 + t1) / 2.0,
+        party_s: [t0, t1],
+        pair_wall_s,
         up_bytes: 2 * idx.len() as u64 * key_bytes(nb),
         down_bytes: 2 * (idx.len() * db.l) as u64,
         rounds: 1,

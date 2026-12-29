@@ -24,11 +24,36 @@ in [the build instructions](README.md#english-wikipedia-history).
 From `twoserver-impl` on the host with the large disk, run
 
 ```sh
-ENWIKI_JOBS=8 ./run_scale.py auto
+./resume_enwiki.sh
 ```
 
-For this full import, eight processes can convert ranges while only one
-downloads. A 429 pauses the shared transfer slot for at least 60 seconds,
+On a restart, first set `ENWIKI_MIN_REUSED` to the number of completed
+ranges in the old log. For example, after 806 completed ranges, run
+
+```sh
+export ENWIKI_MIN_REUSED=806
+./resume_enwiki.sh --check
+# After the check succeeds, stop the old importer in its terminal with Ctrl+C.
+./resume_enwiki.sh 2>&1 | tee -a scale.log
+```
+
+The check reads the checksum manifests and counts existing range files
+without downloading history shards. It also checks for a 7z decoder. The
+launcher uses 7zz, 7z or bsdtar. If none is available it downloads the Ubuntu
+7zip package with apt-get and extracts it under `~/.local/share/enwiki-7zip`
+without changing system packages. To use a preinstalled decoder directly,
+`./run_scale.py auto` has the same import defaults.
+
+The importer compares the ordered page and revision identifiers in the
+two manifests for the same snapshot. It recognizes existing bzip2 results
+by their original filenames, derived from the exact ordered source names
+and checksums. Completed TSVs are assumed intact. Old runs saved no
+independent checksum for converted files. Only finished ranges count.
+It verifies new archives before streaming XML, retains converted TSVs
+even after merging, and skips both old and new completed ranges on
+restart. Conversions use whole Unicode word runs, the existing NLTK word
+and stop lists and the relevant contraction exclusions. Set `ENWIKI_JOBS`
+to change the default 48 converters. One file downloads at a time. A 429 pauses the shared transfer slot for at least 60 seconds,
 honoring a longer Retry-After. Use one importer per host and resume from
 the same directory to reuse completed ranges. Set `ENWIKI_USER_AGENT`
 to a descriptive client identifier with operator contact information
@@ -44,8 +69,11 @@ conversion, completed ranges, external sort files, the final TSV and the
 copies completed ranges from the checkout's original `traces/` directory,
 leaving existing files intact. Stop any earlier importer before restarting.
 Use `ENWIKI_TRACE` for an existing complete, dated importer TSV,
-or `ENWIKI_DUMP_DIR` for a local export. The import can require multiple
-terabytes of network traffic. Run `prepare` alone to prefetch or resume it.
+or `ENWIKI_DUMP_DIR` for a local export. When using a local 7z directory
+with existing bzip2 results, keep the previous manifest at
+`../bzip2/SHA256SUMS` relative to that directory. The default remote
+import uses 7z. Set `ENWIKI_FORMAT=bzip2` to use the old remote format.
+Run `./run_scale.py prepare` alone to prefetch or resume the import.
 Run `baseline` or `continuous` separately to repeat only that experiment.
 Output goes to `$OUT_ROOT/enwiki-scale-<timestamp>` under `results` by default.
 

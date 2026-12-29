@@ -6,6 +6,7 @@ mod gc;
 mod hybrid;
 #[cfg(feature = "class-group")]
 mod kem;
+pub mod read_only;
 mod records;
 mod wave;
 
@@ -83,9 +84,7 @@ impl Config {
 }
 
 type Writes = Vec<Option<ValWrite>>;
-// Hold at most one epoch of sampled writes. A public rebuild changes
-// version keys even when the surviving payloads are identical.
-fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec<Writes>)) {
+fn trace_args(cfg: &Config, a: &Args, n: usize) -> Args {
     let mut d = Args(a.0.clone());
     let fraction = a.f("build-frac", 0.8);
     assert!(
@@ -116,6 +115,13 @@ fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec
         assert!(period > 0);
         d.0.insert("pend-cap".into(), period.to_string());
     }
+    d
+}
+
+// Hold at most one epoch of sampled writes. A public rebuild changes
+// version keys even when the surviving payloads are identical.
+fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec<Writes>)) {
+    let d = trace_args(cfg, a, n);
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let wl = workload(&d, &mut rng);
     let params = log_cfg(&d, &wl);
@@ -248,6 +254,9 @@ fn inputs(cfg: &mut Config, a: &Args, setup: Writes, raw: Vec<Writes>) -> (Vec<V
         (old, new)
     };
     let setup: Vec<_> = setup.into_iter().flatten().map(|w| build(w).1).collect();
+    if raw.is_empty() {
+        return (setup, Vec::new());
+    }
     let mut query_rng = StdRng::seed_from_u64(cfg.seed ^ 492);
     let mut active = setup.clone();
     let mut slots: HashMap<_, _> = active
@@ -324,6 +333,11 @@ struct Metrics {
     write: f64,
     read: f64,
     server: f64,
+    party_s: [f64; 2],
+    server_wall: f64,
+    reader_key: f64,
+    client_open: f64,
+    kem_work: f64,
     refresh: f64,
     dpf: f64,
     owner: usize,

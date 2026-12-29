@@ -12,6 +12,7 @@ rand = { version = "0.8", features = ["small_rng"] }
 curve25519-dalek = { version = "4", features = ["rand_core"] }
 aes = "0.8"
 rayon = "1.12"
+libc = "0.2"
 blake3 = "1"
 bicycl-rs = { version = "=0.2.5", optional = true }
 
