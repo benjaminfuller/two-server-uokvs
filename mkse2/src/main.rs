@@ -313,6 +313,13 @@ fn prep_bench(a: &HashMap<String, String>) {
         edabits: get(a, "edabits", 2776),
     };
     let check = get(a, "check", 0) == 1;
+    let csv = a.get("csv").map(|path| match std::fs::read_to_string(path) {
+        Ok(text) => (path.clone(), text),
+        Err(e) => {
+            eprintln!("prep-bench: cannot read csv={path}: {e}");
+            std::process::exit(1)
+        }
+    });
     let m = measure(&n, get(a, "seed", 1) as u64, check);
     println!(
         "setup (once per server pair): 2 x 128 base OTs, {:.1} ms, {:.1} KB, 2 rounds",
@@ -333,8 +340,7 @@ fn prep_bench(a: &HashMap<String, String>) {
         "total: {:.2} s of both servers' compute (one thread), {:.1} MB between the servers, 2 rounds; a dealer would send {:.1} MB{}",
         t.secs, t.bytes as f64 / 1e6, dealer / 1e6, if check { "; every correlation checked" } else { "" }
     );
-    if let Some(path) = a.get("csv") {
-        let text = std::fs::read_to_string(path).expect("csv");
+    if let Some((path, text)) = csv {
         let mut lines = text.lines();
         let head: Vec<&str> = lines.next().expect("empty csv").split(',').collect();
         let col = |k: &str| head.iter().position(|h| *h == k);
