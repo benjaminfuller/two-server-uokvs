@@ -316,15 +316,7 @@ pub fn run(argv: &[String]) {
                     }
                 }
                 let d = docs.as_mut().unwrap();
-                if act.doc_compactions > 0 {
-                    // MkseLog repacked: rebuild from the live rows
-                    d.compact(&*m, &mut erng);
-                } else {
-                    for &r in &act.doc_rows_written {
-                        let v = m.doc_row_cipher(r, &mut erng);
-                        d.write(r as u32, &v);
-                    }
-                }
+                d.observe(m, &act, &mut erng);
                 if !act.rebuilds.is_empty() {
                     for p in 0..m.val.prm.mu {
                         vdb.set(p, &m.val.encrypt_bucket(p, &mut erng));
@@ -492,10 +484,10 @@ pub fn run(argv: &[String]) {
 /// default): only the rows written so far, appended in write order (where a
 /// new row goes is public anyway); a MkseLog repack rebuilds it from the live
 /// rows, i.e. a compaction. Fixed: every row MkseLog reserves up front.
-struct DocStore {
+pub(crate) struct DocStore {
     dynamic: bool,
-    db: Db,
-    bc: BatchCode,
+    pub(crate) db: Db,
+    pub(crate) bc: BatchCode,
     /// MkseLog row -> position in `db`
     pos: HashMap<u32, usize>,
     nb: usize,
@@ -508,7 +500,7 @@ struct DocStore {
 }
 
 impl DocStore {
-    fn new(m: &MkseLog, l: usize, nb: usize, w: usize, dynamic: bool, erng: &mut StdRng) -> DocStore {
+    pub(crate) fn new(m: &MkseLog, l: usize, nb: usize, w: usize, dynamic: bool, erng: &mut StdRng) -> DocStore {
         let mut st = DocStore { dynamic, db: Db::new(0, l), bc: BatchCode::empty(nb, w, l), pos: HashMap::new(), nb, w, compactions: 0, pad: 0, repack_rows: 0 };
         st.fill(m, erng);
         st
@@ -520,11 +512,21 @@ impl DocStore {
         self.bc = BatchCode::empty(self.nb, self.w, l);
         self.pos.clear();
         let rows: Vec<u32> = if self.dynamic { m.doc_rows_in_use() } else { (0..m.doc_mu() as u32).collect() };
-        for r in rows {
-            let v = m.doc_row_cipher(r as usize, erng);
-            let i = self.db.push(&v);
-            self.bc.push(&v);
+        self.db = Db::new(rows.len(), l);
+        for (i, r) in rows.into_iter().enumerate() {
+            self.db.set(i, &m.doc_row_cipher(r as usize, erng));
             self.pos.insert(r, i);
+        }
+        self.bc = BatchCode::new(&self.db, self.nb, self.w);
+    }
+
+    pub(crate) fn observe(&mut self, m: &MkseLog, act: &Action, coins: &mut StdRng) {
+        if act.doc_compactions > 0 {
+            self.compact(m, coins);
+        } else {
+            for &r in &act.doc_rows_written {
+                self.write(r as u32, &m.doc_row_cipher(r, coins));
+            }
         }
     }
 
@@ -577,7 +579,7 @@ impl DocStore {
         self.repack_rows += self.db.rows;
     }
 
-    fn index(&self, r: usize) -> usize {
+    pub(crate) fn index(&self, r: usize) -> usize {
         *self.pos.get(&(r as u32)).expect("DocMap row read before it was written")
     }
 }

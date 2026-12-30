@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "samples")]
-import run_30k
+from experiments import calibration, subset
 import extend_enwiki
 
 
@@ -21,21 +21,21 @@ class LargeRun(unittest.TestCase):
 
     def test_only_walk_is_shortened(self):
         # 10 s fixed, 44 s for the complete waves and one-server runs.
-        self.assertIsNone(run_30k.allocate(self.spec, 10, 56)["batches"])
+        self.assertIsNone(calibration.allocate(self.spec, 10, 56)["batches"])
         for budget, count in [(57, 1), (88, 10), (89, 11), (124, 18), (500, 18)]:
-            plan = run_30k.allocate(self.spec, 10, budget)
+            plan = calibration.allocate(self.spec, 10, budget)
             self.assertEqual(plan["batches"], {"naive": count, "waves": 18, "one-server": 18})
             self.assertLessEqual(plan["projected_s"], budget)
-        self.assertEqual(run_30k.allocate(self.spec, 10, 200, 6)["matched_batches"], 6)
+        self.assertEqual(calibration.allocate(self.spec, 10, 200, 6)["matched_batches"], 6)
 
     def test_never_skip_failed_walk_batch(self):
         self.spec["epochs"][0]["naive_prefix"] = 7
-        self.assertEqual(run_30k.allocate(self.spec, 10, 1000)["matched_batches"], 7)
+        self.assertEqual(calibration.allocate(self.spec, 10, 1000)["matched_batches"], 7)
         self.spec["epochs"][0]["naive_prefix"] = 0
-        self.assertIsNone(run_30k.allocate(self.spec, 10, 1000)["batches"])
+        self.assertIsNone(calibration.allocate(self.spec, 10, 1000)["batches"])
 
     def test_manifest_has_disjoint_ranges_and_pins_existing_base(self):
-        recipe = json.loads(run_30k.MANIFEST.read_text())
+        recipe = json.loads(subset.MANIFEST.read_text())
         base = json.loads((ROOT / "samples" / "enwiki-parallel.json").read_text())
         self.assertEqual(recipe["articles"], 30000)
         self.assertEqual(recipe["snapshot"], base["snapshot"])

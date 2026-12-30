@@ -28,7 +28,12 @@ impl Db {
     }
     /// Append a row (the database grows as rows are written).
     pub fn push(&mut self, v: &[u8]) -> usize {
-        self.data.extend(std::iter::repeat(0u8).take(self.l));
+        // An exact-sized base can already hold tens of GiB. Leave modest
+        // room for appends instead of doubling every replica on its first edit.
+        if self.data.len() >= 8 << 20 && self.data.capacity() - self.data.len() < self.l {
+            self.data.reserve_exact((self.data.len() / 16).max(self.l));
+        }
+        self.data.resize(self.data.len() + self.l, 0);
         self.rows += 1;
         self.set(self.rows - 1, v);
         self.rows - 1
@@ -78,6 +83,7 @@ pub fn read_multi(prg: &dpf::Prg, db: &Db, idx: &[usize], rng: &mut StdRng) -> (
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Serial,     // Former single-threaded scan, parties measured in sequence.
+    #[cfg(test)]
     Isolated,   // Each party has the whole pool in turn.
     Concurrent, // Two independent evaluations sharing a fixed pool.
 }

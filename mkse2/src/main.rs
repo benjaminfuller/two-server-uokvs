@@ -9,7 +9,7 @@
 //!                design: 2PC ValMap operations, DPF reads (see `mkse.rs`)
 //!
 //! Arguments are key=value except for `mkse` and `evaluate`, which use
-//! --flag value. See EVALUATION.md for the executed comparison.
+//! --flag value. See README.md for the executed comparison.
 
 mod compare;
 
@@ -55,6 +55,7 @@ fn main() {
     match cmd {
         "walk-check" => walk_check(&a),
         "walk-bench" => walk_bench(&a),
+        "prep-bench" => prep_bench(&a),
         "compare" => compare::run(&a),
         "doc-reads" => mkse2::eval::doc_reads::run(&argv[2..]),
         "read-only" => mkse2::eval::read_only::run(&argv[2..]),
@@ -67,6 +68,7 @@ fn main() {
                  evaluate --variant all|naive|one-server|waves [--wave-rounds 14|10|18] [--record-threads N] [--naive-batches N --one-batches N --matched-out FILE] [--plan-only | --pilot-per-epoch N] --mu 128 --batches 1 --checks 1 --bytes 8157 --kem scalar|class-group --pir frodo|spiral [--trace FILE --build-frac 0.8 --doc-spare 0.2 --b 20 --theta 1 --batches 0] [--out FILE]\n\
                  compare: variant=all|naive|one-server|waves mu=1024 load=0.45 batches=2 seed=1 L=256 one_s=4\n\
                  walk-check: mu=512 s=8 alpha=10 t=8 sigma=32 r=1 B=8 productive=0 merge_walks=1 load=0.45 ops=3000 kill=0.4 dummy=0.2 seed=1\n\
+                 prep-bench: fp=76247 and64=51420 dabits=21475 edabits=2776 check=0 seed=1 [csv=FILE]\n\
                  walk-bench: mu=262144 s=8 alpha=10 t=8 sigma=64 r=1 B=32 productive=0 merge_walks=1 load=0.45 ops=200 kill=0.5 seed=1"
             );
             std::process::exit(2)
@@ -296,4 +298,66 @@ fn add(t: &mut Cost, c: &Cost) {
     t.mpc_s += c.mpc_s;
     t.dpf_s += c.dpf_s;
     t.owner_bytes += c.owner_bytes;
+}
+
+/// Joint generation of the dealer's correlations (`prep.rs`), measured on its
+/// own. The defaults are the walk's correlations for one batch of 31
+/// operations. With `csv=FILE` (an `evaluate` output), the measured cost per
+/// correlation is applied to every row's counts.
+fn prep_bench(a: &HashMap<String, String>) {
+    use mkse2::prep::{measure, Counts, DEALER_BYTES};
+    let n = Counts {
+        fp: get(a, "fp", 76247),
+        and64: get(a, "and64", 51420),
+        dabits: get(a, "dabits", 21475),
+        edabits: get(a, "edabits", 2776),
+    };
+    let check = get(a, "check", 0) == 1;
+    let m = measure(&n, get(a, "seed", 1) as u64, check);
+    println!(
+        "setup (once per server pair): 2 x 128 base OTs, {:.1} ms, {:.1} KB, 2 rounds",
+        m.setup.secs * 1e3, m.setup.bytes as f64 / 1e3
+    );
+    println!("{:<14} {:>10} {:>10} {:>12} {:>11} {:>12} {:>12} {:>13}", "correlation", "count", "OTs", "time (s)", "MB sent", "us each", "bytes each", "dealer bytes");
+    let names = ["F_p triple", "AND64 triple", "daBit", "edaBit"];
+    for (k, (cnt, c)) in m.kinds.iter().enumerate() {
+        let per = (*cnt).max(1) as f64;
+        println!(
+            "{:<14} {:>10} {:>10} {:>12.3} {:>11.2} {:>12.3} {:>12.0} {:>13.1}",
+            names[k], cnt, c.ots, c.secs, c.bytes as f64 / 1e6, c.secs / per * 1e6, c.bytes as f64 / per, DEALER_BYTES[k]
+        );
+    }
+    let t = m.total();
+    let dealer: f64 = [n.fp, n.and64, n.dabits, n.edabits].iter().zip(DEALER_BYTES).map(|(&c, b)| c as f64 * b).sum();
+    println!(
+        "total: {:.2} s of both servers' compute (one thread), {:.1} MB between the servers, 2 rounds; a dealer would send {:.1} MB{}",
+        t.secs, t.bytes as f64 / 1e6, dealer / 1e6, if check { "; every correlation checked" } else { "" }
+    );
+    if let Some(path) = a.get("csv") {
+        let text = std::fs::read_to_string(path).expect("csv");
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().expect("empty csv").split(',').collect();
+        let col = |k: &str| head.iter().position(|h| *h == k);
+        let (Some(fp), Some(and), Some(da), Some(eda)) = (col("fp_triples"), col("and64_triples"), col("dabits"), col("edabits")) else {
+            eprintln!("{path}: no fp_triples/and64_triples/dabits/edabits columns");
+            return;
+        };
+        let (var, wl, bat, ws) = (col("variant"), col("workload"), col("batches"), col("write_s"));
+        println!("{path}: offline cost per batch, from the measured cost per correlation");
+        for l in lines {
+            let f: Vec<&str> = l.split(',').collect();
+            let g = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let c = Counts { fp: g(fp) as usize, and64: g(and) as usize, dabits: g(da) as usize, edabits: g(eda) as usize };
+            if c.fp + c.and64 + c.dabits + c.edabits == 0 {
+                continue;
+            }
+            let b = bat.map(|i| g(i)).filter(|&x| x > 0.0).unwrap_or(1.0);
+            let (s, by) = m.estimate(&c);
+            println!(
+                "  {} {}: {:.2} s and {:.1} MB per batch offline; online write {:.2} s per batch",
+                var.and_then(|i| f.get(i)).unwrap_or(&"?"), wl.and_then(|i| f.get(i)).unwrap_or(&"?"),
+                s / b, by / b / 1e6, ws.map(|i| g(i)).unwrap_or(0.0) / b
+            );
+        }
+    }
 }

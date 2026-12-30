@@ -1,257 +1,500 @@
-# twoserver-impl
+# Two-server UOKVS experiments
 
-Simulations, microbenchmarks, and an implementation of the full two-server
-design's write path, for the two-server, multi-owner UOKVS paper
-(`../twoserver/main.tex`). `sim` runs the placement process in the clear;
-`mkse2` runs it as a two-party computation and benchmarks the whole MKSE
-system on Enron and Wikipedia.
-
-## Build and run
-
-For [parallel DocMap reads](DOCMAP.md) on both cached English Wikipedia traces,
-run `./run_docmap.py --dataset both --threads 96`.
-
-For the [read-only ValMap comparison](READS.md) on both cached traces,
-run `./run_reads.py --dataset both`. It checks all three layouts on the 1%
-sample and four waves on full English Wikipedia without replaying updates.
-Use `--after /path/to/continuous` to wait for a running scale test.
-
-For the [1% baseline followed by 24 hours on full English Wikipedia](EVALUATION.md#english-wikipedia-at-scale),
-run `./resume_enwiki.sh` on the benchmark server. It defaults to 7z,
-48 conversion workers and one concurrent transfer.
-This imports the full public history into `~/two-server-uokvs/data-store`
-and uses 96 record workers by default. Set `TRACES` to override the location.
-The full importer downloads one shard at a time across all conversion
-workers. A 429 pauses the download queue while other conversions continue. Restart from the same directory to reuse finished ranges.
-
-For the [30,000-article comparison](EVALUATION.md#30000-article-comparison),
-run `./run_30k.py prepare` first. Once the host is free, run
-`./run_30k.py auto`. It budgets 24 hours for the complete four-wave and
-one-server runs plus a timed prefix of the original walk.
-
-For a day on the 96-core benchmark host, use `./run_parallel.py auto`.
-On first use it downloads five English Wikipedia history ranges (823 MB)
-and generates the cached trace. Run `./run_parallel.py prepare` ahead of
-time to keep this step outside the 24-hour budget. The runner builds the
-encrypted evaluator, runs short pilots and selects an English Wikipedia
-subset using the measured throughput of all three variants.
-Use `./run_parallel.py estimate` to stop after calibration. See the
-[parallel evaluation instructions](EVALUATION.md#parallel-evaluation).
-
-For the small English Wikipedia comparison, run `ONLY=enwiki-64 ./run_server.sh`.
-It uses the [bundled 64-article trace](samples/README.md). It never invokes
-the full Wikipedia downloader. Use the same build dependencies described
-under [English Wikipedia history](#english-wikipedia-history).
-
-```
-RUSTC_BOOTSTRAP=1 cargo build --release
-./run_server.sh                # full suite including English Wikipedia
-BIG=1 ./run_server.sh          # also use a 16 GB database for the microbenchmarks
-ONLY=sim ./run_server.sh       # simulations only (ONLY=bench: benchmarks only)
-ONLY=ring ./run_server.sh      # only the landing-ring grid
-ONLY=mkse ./run_server.sh      # the 2PC walk checks and available MKSE traces
-ONLY=enwiki-64 ./run_server.sh # bundled 64 articles, 32 batches, all three variants
-./run_enwiki.sh                # download the pinned English export and run all three
-ONLY=enwiki ./run_server.sh    # complete three-way replay with a supplied history
-ONLY=enwiki-mkse ./run_server.sh  # separate MKSE log and DocMap accounting
-ONLY=evaluate ./run_server.sh  # all three ValMaps, full encryption, synthetic
-ONLY=enwiki-evaluate ./run_server.sh  # configurable English replay for pilot runs
-MU=65536 ./run_server.sh       # smaller simulations
-```
-
-Results go to `results/<host>-<date>/`, one text file per experiment, plus
-`machine.txt` and `stash_summary.txt`. The stash grid runs one process per core.
-The standalone DPF and placement microbenchmarks remain single-threaded.
-
-## English Wikipedia history
-
-Run from `twoserver-impl` with the matching `../updatable-okvs` source
-alongside it. The server bundle contains both. On a 64-bit Linux host use
-current stable Rust with Cargo, a C++ toolchain, CMake, GMP including
-libgmpxx, OpenSSL development headers, Python 3.10+ with venv, and GNU sort.
-The build needs network access for Cargo dependencies. For example, on
-Debian or Ubuntu with Rust installed, the system packages are
-`build-essential cmake pkg-config libgmp-dev libssl-dev python3 python3-venv git`.
+Run the Wikipedia update and read experiments on a 96-core host from the
+repository root.
 
 ```sh
-./run_enwiki.sh
+./run.py paper --threads 96
 ```
 
-This builds the class-group evaluator first, downloads the
-[December 2026 English history](https://dumps.wikimedia.org/other/mediawiki_content_history/enwiki/2026-12-01/xml/bzip2/),
-and creates `traces/enwiki-2026-12-01.tsv`. It then executes the original
-sequential 2PC walk, one-server BFS with FrodoPIR, and the 14-round four-wave
-controller on the same batches. Find the per-epoch CSV in
-`results/<host>-<date>/evaluate_enwiki.csv`, with separate import and replay
-logs in that directory. The shell returns a failure if an import, placement
-or read check fails.
+The runner builds once and runs two workloads. Each uses the first 80% of
+its chronological edits as the base and replays the remaining 20%. Both
+measure parallel reads during replay.
 
-```sh
-# Put the trace, scratch files and results on large mounted volumes
-TRACES=/scratch/history OUT_ROOT=/data/results ./run_enwiki.sh
-# Reuse a prepared trace or a local export with its SHA256SUMS
-ENWIKI_TRACE=/data/enwiki.tsv ./run_enwiki.sh
-ENWIKI_DUMP_DIR=/data/enwiki/2026-12-01/xml/bzip2 ./run_enwiki.sh
-# Run the entire server suite on the downloaded trace
-ENWIKI_DATE=2026-12-01 ./run_server.sh
-```
-
-Set `ENWIKI_DATE=YYYY-MM-01` to choose a different available export.
-A prepared `ENWIKI_TRACE` takes precedence. The wrapper requires this
-file to exist unless a source directory or date is also specified.
-The importer creates a virtual environment under `TRACES` if
-`${PYTHON:-python3}` lacks NLTK or tqdm. It downloads missing tokenizer
-resources on first use. The default is two workers (`ENWIKI_JOBS`).
-
-The export involves multi-terabyte network traffic. Each worker checks
-SHA-256 and discards each compressed shard after parsing. It retries
-transient failures and checksum mismatches up to four times. Rerun the same
-command to reuse completed ranges in `<trace>.parts/` and any finished TSV.
-Allow space for converted ranges, external sort and the final TSV at once.
-An interrupted evaluation starts again from the prepared trace. It holds
-the live corpus, one epoch of writes and the current encrypted table in
-memory. Both setup and replay can take substantial time. The small checks
-in [EVALUATION.md](EVALUATION.md) give costs for a single batch.
-
-The importer uses the Simple Wikipedia event rules on public main-namespace
-revisions. A document enters the index at its first revision with a recognized
-keyword. Later edits count even with unchanged keywords. Hidden text is
-skipped. Blanks and redirects remove an indexed document, and later content
-can reinsert it. Deleted pages absent from the
-public export cannot be recovered. The earlier Simple Wikipedia
-`traces/wiki.tsv` remains a separate prefix experiment.
-
-The English run counts chronological events in the whole TSV, excluding
-comments and blank lines. It applies the first `floor(0.8 * events)` to
-construct the live documents, lengths and postings. This folds replacements,
-deletions and reinserts into the base. A revision with no keyword change
-still counts. The reader saves the byte offset immediately after that prefix.
-The evaluator seeks to that offset and passes every remaining event through
-the log. The split is independent of physical file size and posting count.
-Each interval of 3,000 appends schedules 31 padded ValMap slots with a flush
-threshold of 203. The CSV counts these batches. Edits can produce multiple
-appends, and log entries can remain pending at the end of the trace.
-The full comparison always runs all three variants, uses 14 rounds per
-four-wave batch, and sets no event or batch limit. For a pilot run,
-`ONLY=enwiki-evaluate` accepts the overrides in [EVALUATION.md](EVALUATION.md).
-
-## Separate MKSE accounting run
-
-`ONLY=enwiki-mkse` and the full suite include the earlier log and DocMap
-experiment. Its dry run sizes the batch and deletion budgets. Set
-`ENWIKI_READS=0` to omit the PIR databases and sampled reads from this
-experiment. Defaults are 10,000 appends per scheduling interval
-(`ENWIKI_BATCH_APPENDS`) and four searches every 50 million appends
-(`ENWIKI_SEARCH_SAMPLE`, `ENWIKI_SEARCH_EVERY`), plus endpoint samples.
-
-The original walk executes the first 512 operations in 2PC and charges
-the measured mean for subsequent operations. Set `TWOPC_OPS=all` to run
-every operation. The four-wave clear model takes the actual insert and
-replacement counts of every scheduled batch. It generates random candidate
-positions and random live deletion targets, starts fresh at ValMap rebuilds,
-and splits wide batches into padded groups of 31. It reports any placement
-failure separately. The search CSV retains the original measured DPF costs
-and adds the modeled 56-slot download and total ValMap download. Searches
-use the existing MKSE read database, with a single candidate pass.
-
-## Executed three-way comparison
-
-Use [the evaluation guide](EVALUATION.md) for the full cost breakdown and
-example runs. The `evaluate` command feeds the same versioned payloads to
-the original walk, one-server BFS and four-wave controller. Each
-queries the encrypted database it updates. `ONLY=enwiki-evaluate` runs
-every scheduled ValMap batch of the 20% suffix by default. It is much
-more expensive than the MKSE accounting run above.
-
-## Fast placement comparison
-
-Use the sibling checkout described under [the MKSE benchmark](#the-two-server-mkse-benchmark-mkse2).
-From this directory run
-
-```sh
-RUSTC_BOOTSTRAP=1 cargo build --release --locked -p mkse2
-target/release/mkse2 compare
-target/release/mkse2 compare variant=naive batches=32
-target/release/mkse2 compare variant=one-server
-target/release/mkse2 compare variant=waves mu=1048576 load=0.75 batches=33825
-ONLY=compare ./run_server.sh  # save a 32-batch run of all three
-```
-
-`compare` defaults to `variant=all mu=1024 load=0.45 batches=2 seed=1 L=256 one_s=4`.
-Each batch replaces 31 distinct live versions. All variants use the same
-seeded stream of old and new keys and the same candidate hash. The setup
-fill is excluded from round and probe averages. A capacity failure stops
-that variant and prints its step. The other variants continue.
-
-| Variant | Code exercised | Interpretation |
+| Workload | Data | Comparison |
 | --- | --- | --- |
-| `naive` | Original `SharedTable::op`, kill DPFs, `SharedTable::merge` and both record shuffles | The roughly 250-round random walk. Eight candidates, ten steps, 64 stash slots, one ring slot per write and one productive walk every 32 writes. |
-| `one-server` | One-server UOKVS `Table::remove`, `insert` and `lookup` | Owner-side BFS with invalidation, four candidates, 20 expansions and 16 stash slots. Set `one_s=8` for equal candidate counts. There is still owner work and communication. |
-| `waves` | Clear four-wave Robin Hood reference | Eight candidates, one attempt per movable item per wave, 56 buffer slots, 348 padded probes per batch. No measured 2PC depth. |
+| `baseline` | Deterministic 1% sample of English Wikipedia | Original 2PC walk, one-server UOKVS and four waves on the same updates |
+| `continuous` | Full English Wikipedia | As many consecutive four-wave batches as fit in 24 hours |
 
-For a full ring cycle use `batches=32`. For a quick depth check `L=1`
-reduces the record payload. The original `walk-check`, `walk-bench` and
-`mkse` commands remain available. See [the comparison notes](PLACEMENT.md)
-for measured results, assumptions and candidate online schedules.
+**A missing full trace can trigger a multi-terabyte import.** Preview the
+configuration with `./run.py paper --dry-run`. For a local check, `./run.py smoke`
+runs four batches on 64 bundled articles, including all three ValMaps and
+DocMap retrieval. It uses eight workers by default.
 
-## What each experiment checks
+## Setup
 
-| Command | Claim in the paper |
+Place the matching `updatable-okvs` checkout (branch `two-server-lib`) at
+`../updatable-okvs`. Use stable Rust with Cargo, Python 3.10+ and GNU sort.
+On Ubuntu install `build-essential`, `cmake`, `pkg-config`, `libgmp-dev`,
+`libssl-dev`, `python3-venv` and `git`. The runner sets `RUSTC_BOOTSTRAP=1`
+for portable SIMD and builds with `-C target-cpu=native`.
+
+The data directory defaults to `$HOME/two-server-uokvs/data-store`. Set
+`TRACES` to use another volume, `ENWIKI_TRACE` for an existing complete dated
+TSV, or `ENWIKI_DUMP_DIR` for a local export with SHA256SUMS. The importer
+reuses completed ranges and the cached 1% sample.
+
+```sh
+./run.py prepare --check
+./run.py prepare
+```
+
+Preparation is optional when running `paper`. To repeat just one workload,
+use `./run.py paper --stages baseline` or `./run.py paper --stages continuous`.
+
+## What a read measures
+
+**ValMap.** Each write batch includes a checked PIR lookup of a live chunk,
+preferring a newly written version. Both two-server layouts evaluate their
+DPF shares concurrently and open candidate and auxiliary records in parallel.
+The one-server baseline runs batched FrodoPIR in the same worker pool.
+The default ValMap read uses one request.
+
+**DocMap.** Both workloads sample the live index during the same edit replay.
+The evaluator builds the document database at the first sampled edit boundary,
+applies subsequent row changes and repacks, and releases it after sampling.
+At each of the first five eligible checkpoints it retrieves 1, 10, 100 and
+1,000 documents. A checkpoint follows an edit after at least one more batch
+interval of log appends. The benchmark checks the result IDs against the
+reference index and every returned row against the current database.
+
+DocMap is shared across placement layouts and measured once per history.
+Its timer includes DPF key generation, concurrent server evaluation and
+reconstruction. It excludes keyword selection, indexing and verification.
+The ValMap and DocMap samples use different queries. Their timings describe
+individual operations and should not be added to estimate a whole search.
+
+```sh
+./run.py paper --sizes 1,10,100 --docmap-queries 5 --buckets 4096
+```
+
+Each document row represents a 1,024-byte chunk with a simulated ciphertext
+aligned to 1,064 bytes. Three replicas distribute requests over buckets.
+A pass queries every nonempty bucket with padding. An overflow needs another
+pass. If no keyword matches the requested number of documents exactly, a
+seeded selection takes that many documents from the closest larger result.
+The raw CSV records both the requested and actual match counts.
+
+## Results
+
+Each run creates `results/paper-YYYYMMDD-HHMMSS/` under the configurable
+`OUT_ROOT`. Start with `report.md`, which updates after each workload.
+`manifest.json` records the invocation, inputs and completed workloads.
+`machine.txt` records build and host information.
+
+| File | Meaning |
 | --- | --- |
-| `sim uniformity` | Every revealed address is uniform, for inserts, version-in-key updates, deletes and dummies alike, and consecutive addresses are independent. The 2PC walk relies on this to reveal addresses (Lemma `fresh`). Also checks that an update's addresses are no more likely than chance to hit the old version's candidates, and that every operation reveals exactly `alpha` addresses. |
-| `sim marks` | Deletion without tombstones: marks per field at a visit, the overflow probability of a sketch of size `t`, and a safety check that no dead item is ever displaced without being detected (`safety-violations` must be 0). |
-| `sim stash` | Kill marks against tombstones-until-rebuild, and productive padding on or off: stash size, moves, and the share of buckets held by dead items. With `ring=B`, the landing ring: the visible stash is rewritten every B operations, each operation writes `ring_r` ring slots, and removals are deferred. With `merge_walks=W` (and `productive=0`), productive walks run only at each rewrite, with W * alpha addresses. Reports leftovers per operation, the live stash at each rewrite (the stash capacity needed), refreshes per operation, and a check that no deleted item is placed back (`resurrections` must be 0). |
-| `sim relay` | Table 3: single-server relay with displacement padding against the natural walk. |
-| `bench ddh` | Re-encryption per 8 KB bucket (256 Ristretto elements): fixed-base refresh (the R2 pad, also client decryption) and the hash-to-curve plus variable-base refresh of the item-key-share variant (S-A). |
-| `bench dpf-write` | Server cost of one DPF write in the linear-OKVS alternative: full-domain expansion with 8 KB outputs. |
-| `bench dpf-read` | Server cost of one two-server DPF read: control-bit expansion plus XOR scan. Answers are verified. |
-| `bench check` | DPF correctness. |
+| `baseline/matched.csv` | Equal prefixes for all layouts, including write and ValMap read times |
+| `baseline/comparison.csv` | Total work by layout and epoch |
+| `continuous/verified.csv` | Consecutive checked batches flushed during replay |
+| `continuous/summary.json` | Verified prefix, appends, real writes and buffer peaks |
+| `{baseline,continuous}/docmap.csv` | Per-query document counts, batch positions, scans, bytes and times |
+| `{baseline,continuous}/docmap-summary.csv` | Means grouped by result size |
 
-Every command takes `key=value` arguments; run a binary with no arguments for
-the list. Common simulator keys: `mu s alpha load ops epoch seed productive
-killmarks sweep mix=insert,update,delete,dummy ring ring_r`.
+To regenerate tables from new or previously saved runs, use
+`./run.py report RESULTS_DIR [MORE_DIRS ...]`. This works offline.
+Older runs retain their recorded read modes.
 
-## The two-server MKSE benchmark (`mkse2`)
+The baseline uses encrypted pilots and a 20% reserve to pick a matched walk
+prefix under a soft 24-hour target. The one-server and four-wave methods
+complete the sample even if they exceed the target. Use `--baseline-hours`
+or `--naive-batches` to change planning. The full-history run has a separate
+`--hours` deadline covering scans, setup, document sampling, rebuilds, writes
+and reads. Only complete checked batches count. A progress log cannot resume
+a partially evaluated encrypted table.
 
-`mkse2` depends on the MKSE workload of updatable-okvs, branch
-`two-server-lib`, which must sit next to this repository as `../updatable-okvs`
-(on the server: `~/updatable-okvs` next to `~/two-server-uokvs`; on a laptop a
-symlink, e.g. `ln -s MKSE/implementation ~/Research/uokvs/updatable-okvs`). Its
-dependency frodo-pir needs `RUSTC_BOOTSTRAP=1` (set by `run_server.sh`). The
-Enron data goes at `./data` (a symlink; ignored by git) or `DATA=...`.
+## Reproduction notes
 
-| Command | What it does |
+<details>
+<summary>Input selection, caching and smaller experiments</summary>
+
+The default source is the December 2026 English Wikipedia public revision
+history. The importer checks each compressed range against the dated manifest.
+It converts public main-namespace revisions to posting deltas and externally
+sorts events. Hidden text and pages absent from the export are unavailable.
+The 1% sample keeps every event for the lowest SHA-256 ranks of
+`enwiki/<page ID>` among final live articles, rounding the sample size down.
+
+Remote import uses one downloader and 48 converters by default. Set
+`ENWIKI_JOBS` to adjust conversion parallelism. A 429 pauses downloads for
+at least 60 seconds and honors a longer Retry-After. The 7z reader accepts
+`7zz`, `7z` or `bsdtar`. On Ubuntu the runner can extract 7zip locally under
+`~/.local/share/enwiki-7zip`. Set `ENWIKI_FORMAT=bzip2` for bzip2.
+Use `ENWIKI_MIN_REUSED` to require a minimum number of existing ranges.
+For a local 7z export, retain the matching `../bzip2/SHA256SUMS` when reusing
+older bzip2 conversions. Keep one importer per host.
+
+| Command | Purpose |
 | --- | --- |
-| `mkse2 walk-check` | Runs the 2PC walk and a plaintext reference side by side and checks, after every operation, the revealed positions, every bucket, the kill-mark power sums, the stash, the ring, the record sources, and that every record decrypts to its item after the shuffles. |
-| `mkse2 walk-bench` | Cost of one ValMap operation at a given table size: 2PC rounds, bytes and compute, kill-DPF evaluation, record refreshes and shuffle, ring merges. |
-| `mkse2 mkse --trace traces/enron.tsv ...` | The same on a timestamped event trace (inserts, edits as keyword diffs, deletions) replayed in order; build traces with `updatable-okvs/data/enron_trace.py` (Enron: Date, X-Origin, deleted-items folders with a modeled deletion delay) and `wiki_trace.py` (a Wikipedia revision-history dump). Reports where ValMap deletions come from. |
-| `mkse2 mkse --data data ...` | The MKSE workload of `uokvs_bench design` (same flags; defaults: random walk, s = 8, alpha = 10) on the full two-server design: each ValMap operation runs as the 2PC walk and record shuffle (the first `--twopc-ops`, the rest charged the mean), and sampled searches read ValMap by DPF (one pass for all candidates) and DocMap by DPF over a cuckoo batch code, with every answer checked. Writes `_ops.csv`, `_search.csv` and a summary row. |
+| `./run.py sweep prepare` | Verify or generate the nested 527–5,632 article samples |
+| `./run.py sweep estimate` | Calibrate a smaller three-way replay |
+| `./run.py subset auto` | Run 30,000 articles under a time limit |
+| `./run.py suite sim` | Run placement simulations |
+| `./run.py suite bench` | Run primitive microbenchmarks |
+| `./run.py suite evaluate` | Check one synthetic write batch |
+| `./run.py bounds` | Compute the four-wave placement schedule |
+| `python3 -B -m unittest discover -s tests` | Test the experiment runner |
 
-What `mkse2` implements: semi-honest two-party computation with a dealer
-(`mpc.rs`; both parties in one process, every message counted, rounds measured
-as the critical path); the random walk with kill marks (additive DPFs of tag
-power sums, Newton's identities and an edaBit zero test at each visit), the
-landing ring, and productive padding either at ring merges (default: one walk's
-budget of alpha addresses per merge, one ring slot per operation) or inside
-every operation (`productive=1`, which makes every stash record a shuffle
-source) (`walk.rs`); the two-pass record
-shuffle with a dealer permutation correlation and key-free refresh of the R2
-DDH pad (`apply.rs`); DPF reads and batch codes (`reads.rs`). Owners submit
-their items' candidate positions as shares, so no PRF is evaluated in 2PC.
+The `valmap` and `docmap` commands remain available for diagnostics on a cached
+80% base without repeating writes. Neither is a stage of `paper`.
+Use `./run.py --help` to list commands.
 
-## Not measured here
+### Bundled trace provenance
 
-The legacy `walk-bench`, `compare` and `mkse` paths use the scalar
-placeholder. `evaluate --kem class-group` measures the experimental KEM.
-All runs assume a dealer. They exclude a distributed OT or PCG replacement
-for it, a private joint rebuild and network latency.
+The source is [one Wikimedia English history file](https://dumps.wikimedia.org/other/mediawiki_content_history/enwiki/2026-12-01/xml/bzip2/enwiki-2026-12-01-p29836467p29848702.xml.bz2)
+from Wikipedia contributors. Its size is 48,294,124 bytes. The source file's
+SHA-256 matches [the snapshot manifest](https://dumps.wikimedia.org/other/mediawiki_content_history/enwiki/2026-12-01/xml/bzip2/SHA256SUMS).
+Page IDs in the third column identify the articles. For attribution and
+revision history use `https://en.wikipedia.org/w/index.php?curid=ID&action=history`.
+The TSV contains derived keyword differences and event metadata.
 
-## Layout
+Of the 527 main-namespace pages whose last visible revision was neither
+blank nor a redirect, select the 64 with the lowest SHA-256 digest of
+`enwiki/<decimal page ID>`. Use their public histories and the same event
+conversion as the full benchmark, then order by time, page ID and within-page
+revision sequence before splitting. The tokenizer skips hidden text and
+begins indexing a page when it first contains a recognized keyword.
 
-- `sim/src/table.rs`: cuckoo table with random-walk eviction, invalidation, padding, productive padding, kill marks or tombstones, and epoch rebuilds.
-- `sim/src/relay.rs`: the single-server relay experiment.
-- `bench/src/dpf.rs`: a Boyle-Gilboa-Ishai DPF with a fixed-key AES PRG: XOR outputs (reads, writes), additive F_p outputs (kill marks), and multi-key read passes.
-- `bench/src/fp.rs`: arithmetic modulo 2^61 - 1.
-- `mkse2/src/eval/`: executed sampled or full ValMap experiments, garbled controller and serialized R2 records.
-- `mkse2/src/`: `mpc.rs`, `walk.rs`, `apply.rs`, `reads.rs`, `mkse.rs` (above).
-- `RESULTS.md`: results of the small runs so far.
+To reproduce the TSV, install the sibling checkout's Python requirements
+(the bundled file used NLTK 3.10.4). With the verified source file available,
+run the following from `twoserver-impl`.
+
+```sh
+python3 samples/rebuild_enwiki_64.py /path/to/enwiki-2026-12-01-p29836467p29848702.xml.bz2 > regenerated.tsv
+cmp samples/enwiki-64.tsv regenerated.tsv
+```
+
+
+The [nested sample manifest](samples/enwiki-parallel.json) pins the original five
+ranges. The [30,000-article recipe](samples/enwiki-30000.json) adds 24,368
+articles from disjoint ranges. Both sort whole histories before splitting.
+The derived traces and compressed cache stay outside Git.
+
+</details>
+
+<details>
+<summary>Placement, record sizes and interpretation of counters</summary>
+
+| Variant | Write path | One search request |
+| --- | --- | --- |
+| `naive` | Original sequential 2PC random walk, ten steps, 64 stash slots, 32-slot ring and its original merge schedule | Eight DPF candidates per chunk and 96 auxiliary records once |
+| `one-server` | Owner BFS, 20 expansions, 16 stash slots, re-encryption of all accessed buckets and stash, incremental PIR database updates | Four candidates per chunk through FrodoPIR or Spiral and 16 stash records once |
+| `waves` | Four waves of 87 lanes. Each real lane tries at most one new candidate per wave. One arithmetic mark check per wave, with equality, arbitration, compaction and routing in garbled circuits | Eight DPF candidates per chunk and 56 pending records once |
+
+Both two-server variants use the same record representation, candidate
+count and mark capacity. The current-version keys are derived before
+measurement. One request includes the auxiliary records even for a direct
+hit. No response determines a second request. The Rust evaluator option
+`--one-s 8` makes the candidate counts equal.
+
+Each paper workload schedules 31 slots per 1,000 log appends and uses a flush
+threshold of ten. A single edit can generate several appends. Public ValMap
+rebuilds occur every million appends for the sample and every ten million
+for the full history. DocMap repacks preserve pending postings.
+
+[The four-wave evaluator](mkse2/src/eval/wave.rs) defaults to **14 online
+rounds per batch** with a semi-honest dealer. A round permits simultaneous
+messages. Four waves require five circuits because the final addresses
+still need resolution. Each circuit takes two rounds. One batched arithmetic
+exchange precedes each of the four resolution circuits.
+
+| Rounds | Work completed |
+| --- | --- |
+| 1–2 | Filter buffer deletions and open wave 1. |
+| 3–5 | Check marks at the first addresses, resolve wave 1 and open wave 2. |
+| 6–8 | Resolve wave 2 in the same way and open wave 3. |
+| 9–11 | Resolve wave 3 and open wave 4. |
+| 12–14 | Resolve wave 4, compact, update shared metadata and produce the final shuffled routing. Overlap both record transfers with this stage. |
+
+* `write_rounds` counts online server-to-server dependencies for the
+  measured batches including ring merges. The one-server owner still
+  communicates. `owner_bytes`, `control_bytes` and `record_bytes` separate
+  submission, interserver control and the two record passes. Add the last
+  two to compare interserver traffic.
+* `gc_inputs`, `gc_ands` and `gc_dealer_bytes` describe the streamed
+  garbling, labels, masks and routing correlations. The total
+  `gc_dealer_bytes` includes the arithmetic preprocessing reported in
+  `field_dealer_bytes`. Count it once. For waves, `wave_rounds_per_batch`
+  records the selected schedule even in a setup-only row. The walk reports its
+  arithmetic and bitwise triples, daBits and edaBits as counts. A zero
+  in the GC column for the walk says nothing about the cost of generating
+  those correlations.
+* `read_rounds` counts single-stage lookups, one per nonempty query batch.
+  `checked` counts verified chunk values. Read uploads and downloads include
+  both DPF servers where applicable. Frodo's packed hint deltas and
+  database-dependent client state are separate columns.
+* Times are seconds on one machine. Write time includes simulation of
+  both parties and preprocessing, record encoding and shuffles. Read
+  time includes trial decryption. `read_server_s` uses the mean server time
+  for DPF. Wall time varies with hardware and other activity. These are
+  local measurements with protocol traffic counted from message formats.
+  No sockets, network delay or OT-based dealer replacement are included.
+
+## Record encoding and scope
+
+The one-server record has 35 bytes of nonce, metadata and check overhead.
+For the two-server record, a keyed digest and length precede the payload.
+Each 29-byte chunk is reversibly encoded in a Ristretto point using an
+even counter and a fixed high byte. R2 adds a fixed-base pad per point.
+The experimental class-group KEM stores a ciphertext of the pad scalar and
+an independent encryption of zero under the same key. A pass adds a fresh
+scalar to the pad and ciphertext, blinds the ciphertext with a power of
+the zero encryption, and updates that zero encryption independently.
+The four serialized forms occupy 2,432 bytes. At the default payload
+the one-server record is 8,192 bytes and the class-group record is
+11,456 bytes. The two-server bandwidth comparison includes this expansion.
+
+This is a reproducible research benchmark with seeded coins and a trusted
+dealer. The shared-state checker can reconstruct internal state. The new
+garbling, key privacy and rerandomization require independent security
+analysis. No production security claim follows from the functional tests.
+
+The additional `read_server_wall_s` field measures the server phase including
+overlap. The report divides cumulative times by the total number of checked
+batches across all epochs.
+
+</details>
+
+<details>
+<summary>Buffer sizing and rebuild-free experiments</summary>
+
+The scale runner retains 56 readable slots and eight deletion marks per
+bucket per candidate index. The conditional calculation below bounds only
+**placement buffer overflow in one epoch**. It assumes fresh independent
+uniform positions conditional on past probes, choices independent of unseen
+positions, no candidate reuse by a version, atomic batches, and exact
+deletions before placement. It excludes mark overflow, tag collisions,
+log capacity and protocol security. An experiment spanning several epochs
+must account for each epoch separately.
+
+For each power-of-two table size m from 2^16 through 2^25, the runner caps
+live versions at n = floor(0.45 m), including unplaced versions. Setup
+uses groups of up to 31, followed by at most B = floor(m/31) update batches.
+It charges all 31 slots against the budget even for dummy inputs. Table
+sizing uses the full epoch in advance, including any unmeasured suffix.
+
+## Calculation
+
+Run `./run.py bounds` to evaluate [the placement bounds](experiments/bounds.py). Write ρ = 0.45.
+In a wave, resolve contenders in lane order with higher probe age winning.
+A loser waits until the next wave. This gives one loser for each occupied
+probe, even with several contenders at one bucket.
+
+* A movable input produces another movable item with conditional probability
+  at most ρ in each wave. The item can change identity. After four waves
+  the number still movable at any boundary is dominated by a sum of
+  independent Binomial(31, ρ^(4j)) variables for cohort ages j ≥ 1.
+  Convolve 256 cohorts and bound older survivors by their expected count.
+* At most n + 31B free hits occur over the epoch. After i free hits the
+  occupied probability is at most min(i/m, ρ). Bound total attempts by
+  independent geometric waiting times for these hits. Use their generating
+  functions at 1.002 and round failure probabilities up in groups of 1,024.
+* A loss at age at least r requires both contenders to have age at least r.
+  It must repeat a position in the subsequence of probes of age at least r.
+  Membership is decided before exposing a position. Pad this stream with
+  fresh addresses to a deterministic length h. On paths with at most h
+  such probes, the losses bound the next level's attempts. No conditioning
+  on the eventual length is needed.
+* Split h at b = min(h, floor(−m log(1−ρ))). For the prefix, repeats equal
+  b − m plus the number of empty buckets. Any j fixed buckets are all empty
+  with probability (1−j/m)^b ≤ ((1−1/m)^b)^j, so the empty-count generating
+  function for z ≥ 1 is bounded by the binomial one with m trials and
+  probability (1−1/m)^b. For b ≤ m, another bound uses repeat probabilities
+  at most (i−1)/m on probe i and the arithmetic-geometric mean inequality
+  to replace them by (b−1)/(2m). For the suffix use Binomial(h−b, ρ).
+  Add the two upper quantiles to bound losses at this level.
+
+The attempt bound and two tails for each of eight levels use 10^−15 each.
+The last loss bound e reserves slots for exhausted items. For capacity q
+add 17 × 10^−15 to the movable tail at q + 1 − e multiplied by
+ceil(n/31) + B boundaries. The smallest q meeting 2^−40 in this calculation
+is reported as sufficient. The implementation continues to use all 56.
+
+## Real-history check
+
+With 65,536 buckets the calculation allows 2,114 post-setup batches and
+19 slots suffice under the assumptions. In the 5,632-article clear replay
+at threshold 10, 18 placement seeds completed 469 batches each. Of 10,442
+real writes, 10,014 replaced an old version, growing live chunks from
+22,085 to 22,513. The largest buffer held four items during setup and
+three during replay. No exhausted version remained at a checked boundary.
+The maximum mark count was five of eight. This shorter trace ended at
+34.35% load. Its observed peaks do not establish a smaller safe capacity.
+
+## Rebuild-free Wikipedia replay
+
+The [wave_horizon example](mkse2/examples/wave_horizon.rs) replays a
+chronological TSV with the four-wave placement reference. It retains
+actual chunk versions, replacement targets, shuffled slot order and
+padding. The workload seed stays at 1. Placement seeds change the
+candidate hashes, tags and padding coins. No edits are repeated.
+
+```sh
+export RUSTC_BOOTSTRAP=1 RUSTFLAGS='-C target-cpu=native'
+cargo build --release --locked -p mkse2 --example wave_horizon
+driver=target/release/examples/wave_horizon
+trace=results/enwiki-parallel-20261221-064037/enwiki-5632.tsv
+"$driver" --trace "$trace" --loads 45,50,55,60,65,70,75,76,77,78,79,80,85,90 --mu 65536 > base.csv
+"$driver" --trace "$trace" --build-frac 0 --loads 45,55,60,65,70,71,72,73,74,75,77,80,85,90 > full-history.csv
+"$driver" --trace "$trace" --build-frac 0 --b 50 --loads 55,60,65,70,72,75 > frequent.csv
+"$driver" --trace "$trace" --b 1000 --theta 10 --mu 65536 > threshold10.csv
+```
+
+Use the path to the extracted TSV from your run. The defaults are
+18 seeds, an 80% base, 100 appends per batch and a flush threshold of 1.
+Both runs with `--build-frac 0` start empty. The load targets express
+the ratio of final live chunks to buckets as percentages.
+Each percentage sets the table size by rounding up the required number
+of buckets, with no power-of-two padding. The optional `--mu` adds a
+specific table size. The load grows during replay. Use `--counts-only`
+with the same workload options for cumulative writes and live chunks by
+batch. `--seeds` sets the number of placement trials. Use
+`RAYON_NUM_THREADS` to limit concurrent trials and memory.
+
+The experiment disables scheduled ValMap rebuilds, permits DocMap repacks
+and measures the pending postings needed in snapshots. The pending log
+can grow, especially with a larger flush threshold. This experiment
+measures placement only and excludes encryption, PIR, and network costs.
+The model stops at the first failure. Only fully completed batches count
+toward `complete_writes`, which excludes setup and dummy slots.
+`replay_peak` and `mark_peak` include the failing attempt.
+`exhausted_peak` counts pending versions that have tried all eight
+candidates, measured after successful batches. Every complete run checks
+all final live versions. Completion establishes only the observed duration.
+
+</details>
+
+<details>
+<summary>Historical simulation and microbenchmark results</summary>
+
+Full-size run: `results/ben-20261210-1214/` on `ben`, an AMD Ryzen Threadripper
+PRO 9995WX (96 cores; benchmarks are single-threaded), at commit bf0ea25.
+Simulations use mu = 2^20 buckets, alpha = 10, load 0.5, and 4·mu operations,
+split evenly among inserts, version-in-key updates, deletes and dummies. They
+rebuild every mu operations unless noted, and use s = 4 except in the stash
+grid. The small runs from the 2-core cloud VM (mu = 65,536) agree with
+everything below.
+
+## Revealed addresses are uniform
+
+Chi-square over 256 bins, per operation type, seeds 1–3:
+
+| Type | p-values (seeds 1, 2, 3) |
+| --- | --- |
+| Insert | 0.78, 0.39, 0.33 |
+| Update (version in key) | 0.14, 0.72, 0.70 |
+| Delete | 0.83, 0.15, 0.39 |
+| Dummy | 0.14, 0.23, 0.45 |
+| Consecutive pairs (16×16) | 0.51, 0.79, 0.042 |
+
+- **Uniformity.** One of 15 tests falls below 0.05, which is what chance predicts.
+- **Fixed count.** Every one of the 4.2 million operations per run revealed exactly alpha addresses.
+- **No update linkage.** About 10.5 million addresses per run came from updates. Of these, 36, 40 and 45 hit the old version's candidates, against 40 expected by chance (s/mu = 3.8e-6) and 41, 41 and 50 for a random-position control.
+
+## Kill marks are safe, and t = 8 is ample
+
+| Run | Kills | Safety violations | Mean marks per field at a visit | P(field > 2) | P(field > 4) | Most marks seen |
+| --- | --- | --- | --- | --- | --- | --- |
+| even mix, no sweep | 2.10M | 0 | 0.041 | 5.8e-5 | 5.6e-8 | 5 |
+| even mix, 10 sweep visits/op | 2.10M | 0 | 0.022 | 1.0e-5 | 0 | 4 |
+| 80% of operations kill a key | 2.94M | 0 | 0.057 | 1.4e-4 | 2.3e-7 | 6 |
+
+Each run covers about 1.8 × 10^8 field visits (3.5 × 10^8 with sweep).
+
+## Stash: kill marks are essential, and productive padding pays off at s ≥ 6
+
+Stash mean (max). "Tombstones" leave dead items in place until the rebuild:
+
+| s | Epoch | Tombstones | Tombstones + productive | Kill marks | Kill marks + productive |
+| --- | --- | --- | --- | --- | --- |
+| 4 | mu | 22,047 (105,720) | 19,825 (99,055) | 4,535 (10,986) | 4,435 (10,897) |
+| 4 | mu/2 | 5,119 (15,045) | 4,484 (12,823) | 2,531 (4,873) | 2,403 (4,687) |
+| 6 | mu | 11,130 (73,494) | 4,171 (45,172) | 379 (1,097) | 186 (751) |
+| 6 | mu/2 | 1,142 (4,652) | 152 (655) | 205 (415) | 63 (188) |
+| 8 | mu | 10,003 (67,114) | 909 (21,319) | 211 (383) | 5.7 (51) |
+| 8 | mu/2 | 995 (4,059) | 2.5 (52) | 146 (248) | 1.1 (52) |
+
+- **Dead items.** They hold about 4% of buckets under kill marks, against 12% (epoch mu/2) to 22% (epoch mu) under tombstones. Tombstones also roughly double the moves per operation (1.2–1.6, against 0.7–0.9).
+- **s = 4 is not viable** under this churn. Too many items exhaust their states.
+- **Recommended setting: s = 8 with kill marks and productive padding.** The stash stays at a mean of 1–6 items and never exceeds 52, so 64 stash slots would have sufficed. The maximum of about 52 appears regardless of epoch and is most likely set right after a rebuild.
+
+## Relay padding (paper Table 3)
+
+mu = 20,000 and mu = 2^20 agree to within 3%:
+
+| s | Natural: stash/op | Displacement: stash/op | Displacement: moves/op |
+| --- | --- | --- | --- |
+| 4 | 0.036 | 0.150 | 1.03 |
+| 8 | 0.0022 | 0.111 | 2.52 |
+| 16 | 0 | 0.043 | 4.60 |
+
+## Microbenchmarks (one core)
+
+| What | Threadripper | Cloud Xeon 2.3 GHz | Earlier estimate |
+| --- | --- | --- | --- |
+| Fixed-base refresh, 256 elements (R2 pad; client decryption) | 2.52 ms | 2.9–3.0 ms | part of 5–25 ms |
+| Hash-to-curve + variable-base refresh, 256 elements (S-A) | 8.61 ms | 12.9–14.1 ms | 13 ms |
+| DPF write, 8 KB outputs, per 16 GB of share | 4.2 core-s | 8.5–9.4 core-s | 16 core-s |
+| DPF read, 8 KB rows, 16 GB | 0.03 s expansion + 0.32 s scan | 0.06 + 0.71 s | 1 s |
+
+- **What the DPF read scan touches.** Each server XORs only the rows whose control bit is set, about half of them. The quoted GB/s is over the whole database.
+- **Not yet measured:** the class-group KEM, the 2PC walk, and the two-pass shuffle.
+
+## Landing ring (mu = 2^20)
+
+The visible stash is rewritten every B operations and at every rebuild. Each
+operation writes r = 2 ring slots, and removals are deferred to the rewrite.
+σ is the largest live stash at any rewrite, i.e. the stash capacity the run
+needed. Runs use 4·mu operations, kill marks and productive padding (at most
+one productive walk per operation with the ring). The ring rows are from the
+cloud VM after a fix that counts the stash a rebuild leaves; the no-ring
+column is from `results/ben-20261210-1214`.
+
+| s | Epoch | σ, ring | Refreshed per op per server, ring (B = 32) | Without ring (α + σ) | Reader download, ring (σ + rB) | Without ring |
+| --- | --- | --- | --- | --- | --- | --- |
+| 6 | mu | 762 | 35.8 | 761 | 826 | 751 |
+| 6 | mu/2 | 176 | 17.5 | 198 | 240 | 188 |
+| 8 | mu | 58 | 13.8 | 61 | 122 | 51 |
+| 8 | mu/2 | 66 | 14.1 | 62 | 130 | 52 |
+
+- **Cost for other B.** Refreshes per operation are α + r + σ/B: at s = 8, 15.6 for B = 16 and 12.9 for B = 64.
+- **Ring capacity.** No operation produced more than one leftover, so r = 2 never overflowed.
+- **Safety.** No deleted item was placed back (resurrections = 0).
+- **When it helps.** The ring cuts refreshes 21× (s = 6, epoch mu), 11× (s = 6, epoch mu/2) and 4.4× (s = 8). It adds rB slots per read.
+- **Earlier ring runs.** The "live stash at a rewrite" in `results/ben-20261210-1324` misses the stash a rebuild leaves, so it understates σ and shrinks as B grows. Ignore that column there; the other columns are valid.
+
+## Productive padding at ring merges (mu = 2^20, container, 2 cores)
+
+`sim stash` with kill marks, the landing ring (B = 32), epoch mu, 4 mu operations.
+"Per op" is productive padding inside every operation (one walk at most);
+"merge walks W" runs productive walks only at each ring merge, with a budget of
+W * alpha addresses. Sources = records each server refreshes per operation in
+the record shuffle (per-op productive padding must take all sigma stash records
+as sources, because the moved item comes from a secret stash slot).
+
+| s | epoch | productive padding | live stash at a rewrite: mean / max | shuffle sources per op |
+| --- | --- | --- | --- | --- |
+| 8 | mu | none | 211 / 383 | 27.0 |
+| 8 | mu | per op | 6.1 / 58 | 74.8 |
+| 8 | mu | merge walks 1 | 5.2 / 52 | 16.9 |
+| 8 | mu | merge walks 2 | 5.4 / 50 | 17.2 |
+| 8 | mu | merge walks 4 | 5.1 / 57 | 18.0 |
+| 8 | mu/2 | per op | 0.7 / 66 | 83.1 |
+| 8 | mu/2 | merge walks 1 | 0.9 / 54 | 17.0 |
+| 6 | mu | per op | 183 / 762 | 800.8 |
+| 6 | mu | merge walks 1 | 182 / 702 | 37.3 |
+| 6 | mu/2 | per op | 56 / 176 | 196.5 |
+| 6 | mu/2 | merge walks 1 | 61 / 168 | 20.6 |
+
+- One merge walk (alpha addresses every 32 operations) keeps the stash where per-operation productive padding keeps it, at a fraction of the shuffle cost. More merge walks do not help: stash inflow is about 7e-4 items per operation.
+- Without productive walks inside operations, an operation's only possible leftover is its own item, so one ring slot per operation (r = 1) suffices; no run had more than one.
+
+The 2PC walk at mu = 2^18 (`mkse2 walk-bench`, s = 8, sigma = 64, B = 32,
+both servers' compute on this container): with per-op productive padding (r = 2),
+154 record refreshes per operation (718 ms) plus 6.5 amortized at merges; with
+one merge walk (r = 1), 24 per operation (73 ms) plus 6.6 at merges (21 ms).
+The kill-mark DPFs (s full-domain evaluations per operation, 280-420 ms) are
+now the largest cost; 2PC compute is under 1 ms and 227 rounds per operation
+plus 22 amortized at merges.
+
+</details>

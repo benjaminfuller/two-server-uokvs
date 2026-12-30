@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import run_docmap as dm
+from experiments import cli, datasets, docmap as dm
 
 
 def sample_rows():
@@ -22,7 +22,7 @@ def sample_rows():
 
 class DocMapTest(unittest.TestCase):
     def summary(self, rows):
-        return dm.summarize("sample", rows, [100], 1, 96, 64, False, False)
+        return dm.summarize("sample", rows, [100], 1, 96, 64, False)
 
     def test_validates_matched_results(self):
         self.assertEqual(self.summary(sample_rows())[0]["exact_matches"], 0)
@@ -30,7 +30,7 @@ class DocMapTest(unittest.TestCase):
         for invalid in (rows[:-1], rows+rows[:1]):
             with self.assertRaises(ValueError):
                 self.summary(invalid)
-        for k, value in (("keyword", "different"), ("down_bytes", "1"), ("rows_scanned", "3000"),
+        for k, value in (("mode", "serial"), ("down_bytes", "1"), ("rows_scanned", "3000"),
                          ("passes", "0"), ("server_wall_ms", "nan"), ("checked", "124")):
             with self.subTest(field=k), self.assertRaises(ValueError):
                 self.summary(rows[:-1] + [dict(rows[-1], **{k: value})])
@@ -57,15 +57,15 @@ class DocMapTest(unittest.TestCase):
                 self.assertTrue((out.parent / "sample/summary.csv").exists())
             return 1, sample_rows()
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", OUT_ROOT=tmp), \
-                patch("sys.argv", ["run_docmap.py", "--sizes", "100", "--queries", "1", "--buckets", "64"]), \
-                patch.object(dm, "check_trace", return_value={}), patch.object(dm.os, "chdir"), \
+                patch("sys.argv", ["run.py", "docmap", "--sizes", "100", "--queries", "1", "--buckets", "64"]), \
+                patch.object(datasets, "check_trace", return_value={}), patch.object(cli.os, "chdir"), \
                 patch.object(dm.bench, "build", return_value="binary") as build, \
                 patch.object(dm.bench, "execute", side_effect=execute), redirect_stdout(io.StringIO()):
-            dm.main()
+            cli.main()
             build.assert_called_once()
             self.assertEqual([c["--expected-docs"] for c in calls], ["63845", "6461802"])
             self.assertEqual([c["--expected-events"] for c in calls], ["8392595", "875912749"])
             self.assertEqual([c["--doc-spare"] for c in calls], ["32", "0.2"])
             self.assertEqual([c["--val-every"] for c in calls], ["1000000", "10000000"])
             with next(Path(tmp).glob("enwiki-docmap-*/summary.csv")).open() as f:
-                self.assertEqual([r["dataset"] for r in csv.DictReader(f)], ["sample"]*3 + ["full"]*3)
+                self.assertEqual([r["dataset"] for r in csv.DictReader(f)], ["sample", "full"])

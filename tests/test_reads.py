@@ -1,3 +1,4 @@
+import csv
 import contextlib
 import io
 import json
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import run_reads as reads
+from experiments import cli, datasets, valmap as reads
 
 
 class ReadTest(unittest.TestCase):
@@ -31,7 +32,7 @@ class ReadTest(unittest.TestCase):
 
     def test_scale_wire_sizes_and_summary(self):
         report = self.summary(self.rows[::-1])
-        self.assertEqual(len(report), 7)
+        self.assertEqual(len(report), 3)
         for r in report:
             self.assertEqual((r["wall_ms"], r["p50_ms"], r["p95_ms"]), (30, 20, 60))
 
@@ -39,42 +40,42 @@ class ReadTest(unittest.TestCase):
         for rows in [self.rows[:-1], self.rows + [self.rows[0]]]:
             with self.assertRaises(ValueError):
                 self.summary(rows)
-        for k, bad in (("base_index", "17"), ("rounds", "2"), ("checked", "0"),
+        for k, bad in (("mode", "serial"), ("base_index", "17"), ("rounds", "2"), ("checked", "0"),
                        ("up_bytes", "0"), ("down_bytes", "0"), ("cpu_ms", "nan")):
             with self.subTest(field=k), self.assertRaises(ValueError):
                 self.summary(self.rows[:-1] + [dict(self.rows[-1], **{k: bad})])
 
     def test_wrong_sample_stops_before_build(self):
-        with patch("sys.argv", ["run_reads.py", "--trace", __file__]), \
+        with patch("sys.argv", ["run.py", "valmap", "--trace", __file__]), \
                 patch.object(reads.bench, "build") as build, \
                 contextlib.redirect_stderr(io.StringIO()) as log, \
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
-            reads.main()
+            cli.main()
         self.assertIn("unexpected trace SHA256", log.getvalue())
         build.assert_not_called()
 
     def test_full_wire_sizes_and_base(self):
-        spec = reads.DATASETS["full"]
+        spec = datasets.DATASETS["full"]
         rows = [r for r in self.rows if r["variant"] == "waves"]
         for r in rows:
             r.update(mu="8388608", live="2939378", up_bytes="6896")
         report = reads.summarize(rows, ["waves"], spec.mu, spec.live, 96, 3)
-        self.assertEqual(len(report), 3)
+        self.assertEqual(len(report), 1)
         self.assertTrue(all(r["down_bytes"] == "824832" for r in report))
 
     def test_full_checks_header_and_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             trace = Path(tmp) / "trace.tsv"
-            source = reads.FULL_HEADER + b"\n"
+            source = datasets.FULL_HEADER + b"\n"
             trace.write_bytes(source)
-            full = reads.DATASETS["full"]
+            full = datasets.DATASETS["full"]
             with self.assertRaises(ValueError):
-                reads.check_trace(full, trace)
-            with patch.object(reads, "FULL_BYTES", len(source)):
-                self.assertEqual(reads.check_trace(full, trace)["size"], len(source))
+                datasets.check_trace(full, trace)
+            with patch.object(datasets, "FULL_BYTES", len(source)):
+                self.assertEqual(datasets.check_trace(full, trace)["size"], len(source))
                 trace.write_bytes(source.replace(b"2026", b"2025"))
                 with self.assertRaises(ValueError):
-                    reads.check_trace(full, trace)
+                    datasets.check_trace(full, trace)
 
     def test_wait_requires_a_verified_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,14 +106,14 @@ class ReadTest(unittest.TestCase):
                     for r in self.rows if r["variant"] == "waves"]
             return 2, rows
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", OUT_ROOT=tmp), \
-                patch("sys.argv", ["run_reads.py", "--dataset", "both", "--queries", "3"]), \
-                patch.object(reads, "check_trace", return_value={}), \
+                patch("sys.argv", ["run.py", "valmap", "--dataset", "both", "--queries", "3"]), \
+                patch.object(datasets, "check_trace", return_value={}), \
                 patch.object(reads.bench, "build", return_value="binary") as build, \
                 patch.object(reads.bench, "execute", side_effect=execute), \
-                patch.object(reads.os, "chdir"), contextlib.redirect_stdout(io.StringIO()):
+                patch.object(cli.os, "chdir"), contextlib.redirect_stdout(io.StringIO()):
             for r in self.rows:
                 r["server_wall_ms"] = "1"
-            reads.main()
+            cli.main()
             build.assert_called_once()
             self.assertEqual([c["--variant"] for c in calls], ["all", "waves"])
             self.assertEqual([c["--val-every"] for c in calls], ["1000000", "10000000"])
@@ -120,5 +121,5 @@ class ReadTest(unittest.TestCase):
             self.assertEqual([c["--expected-events"] for c in calls], ["8392595", "875912749"])
             report = next(Path(tmp).glob("enwiki-reads-*/summary.csv"))
             with report.open() as f:
-                rows = list(reads.csv.DictReader(f))
-            self.assertEqual([r["dataset"] for r in rows], ["sample"]*7 + ["full"]*3)
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r["dataset"] for r in rows], ["sample"]*3 + ["full"])

@@ -46,19 +46,17 @@ fn compact_history_reads_have_matching_trials_and_no_replay() {
         .skip(1)
         .map(|s| s.split(',').collect::<Vec<_>>())
         .collect();
-    assert_eq!(rows.len(), 12);
-    for group in rows.chunks_exact(3) {
-        for mode in ["serial", "isolated", "concurrent"] {
-            let row = group.iter().find(|r| r[8] == mode).unwrap();
-            assert_eq!(&row[..8], &group[0][..8]);
-            assert_eq!(&row[9..17], &group[0][9..17]);
-            assert_eq!(row[5], row[23]);
-            assert_eq!(row[6], "423");
-            assert_eq!(row[7], "4");
-            assert_eq!(row[11], "1064");
-            if row[0] == "10" {
-                assert!(row[12].parse::<usize>().unwrap() > 1);
-            }
+    assert_eq!(rows.len(), 4);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], if i < 2 { "1" } else { "10" });
+        assert_eq!(row[1], (i % 2).to_string());
+        assert_eq!(row[8], "concurrent");
+        assert_eq!(row[5], row[23]);
+        assert_eq!(row[6], "423");
+        assert_eq!(row[7], "4");
+        assert_eq!(row[11], "1064");
+        if row[0] == "10" {
+            assert!(row[12].parse::<usize>().unwrap() > 1);
         }
     }
 }

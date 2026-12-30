@@ -9,6 +9,7 @@ pub mod eval;
 mod marks;
 pub mod mkse;
 pub mod mpc;
+pub mod prep;
 pub mod reads;
 pub mod walk;
 pub mod waves;

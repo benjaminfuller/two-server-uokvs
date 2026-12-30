@@ -1,6 +1,5 @@
 //! Static ValMap lookups. Build epoch zero once per layout and never replay edits.
 use super::*;
-use crate::reads::Mode;
 
 pub(super) fn process_seconds() -> f64 {
     let mut t = libc::timespec {
@@ -151,81 +150,58 @@ pub fn run(args: &[String]) {
             meta.aux = v.aux_rows();
         }
         let setup_s = start.elapsed().as_secs_f64();
-        let modes = if one.is_some() { 1 } else { 3 };
         eprintln!("static {name} ready in {setup_s:.2}s");
         for (i, &slot) in draws.iter().enumerate() {
-            // Rotate execution order and give all DPF modes identical key pairs.
-            for j in 0..modes {
-                let mode = [Mode::Serial, Mode::Isolated, Mode::Concurrent][(i + j) % modes];
-                let label = match (name, mode) {
-                    ("one-server", _) => "frodo",
-                    (_, Mode::Serial) => "serial",
-                    (_, Mode::Isolated) => "isolated",
-                    (_, Mode::Concurrent) => "concurrent",
-                };
-                let value = &setup[slot];
-                let mut coins = StdRng::seed_from_u64((cfg.seed ^ 622).wrapping_add(i as u64));
-                let mut m = Metrics {
-                    row: meta.row,
-                    ..Metrics::default()
-                };
-                let cpu = process_seconds();
-                pool.install(|| {
-                    if let Some((table, pir, stash, _, _)) = &mut one {
-                        drivers::query_one(
-                            &cfg,
-                            table,
-                            pir,
-                            stash,
-                            std::slice::from_ref(value),
-                            &mut m,
-                        );
-                    } else {
-                        vault
-                            .as_ref()
-                            .unwrap()
-                            .search_mode(&[value], &mut m, &mut coins, mode);
-                    }
-                });
-                let cpu = process_seconds() - cpu;
-                assert_eq!((m.checked, m.read_rounds), (1, 1));
-                if i < warmup {
-                    continue;
-                }
-                let [ta, tb] = m.party_s;
-                let nonserver = m.read - m.server_wall;
-                let other = nonserver - m.reader_key - m.client_open;
-                // Hypothetical separate hosts with the measured per-party resources.
-                // Concurrent mode already includes contention so report its wall time.
-                let critical = if mode == Mode::Concurrent {
-                    m.read
+            let label = if one.is_some() { "frodo" } else { "concurrent" };
+            let value = &setup[slot];
+            let mut coins = StdRng::seed_from_u64((cfg.seed ^ 622).wrapping_add(i as u64));
+            let mut m = Metrics {
+                row: meta.row,
+                ..Metrics::default()
+            };
+            let cpu = process_seconds();
+            pool.install(|| {
+                if let Some((table, pir, stash, _, _)) = &mut one {
+                    drivers::query_one(
+                        &cfg,
+                        table,
+                        pir,
+                        stash,
+                        std::slice::from_ref(value),
+                        &mut m,
+                    );
                 } else {
-                    nonserver + ta.max(tb)
-                };
-                let times = [
-                    m.read,
-                    cpu,
-                    ta,
-                    tb,
-                    m.server_wall,
-                    critical,
-                    m.reader_key,
-                    m.client_open,
-                    m.kem_work,
-                    other,
-                ]
-                .map(|s| format!("{:.6}", s * 1000.0))
-                .join(",");
-                writeln!(out,"{name},{label},{},{slot},{},{},{threads},{},{},{},{setup_s:.6},{times},{},{},{},{}",
-                    i-warmup,cfg.mu,setup.len(),cfg.bytes,meta.row,meta.aux,m.up,m.down,m.read_rounds,m.checked).unwrap();
+                    vault.as_ref().unwrap().search(&[value], &mut m, &mut coins);
+                }
+            });
+            let cpu = process_seconds() - cpu;
+            assert_eq!((m.checked, m.read_rounds), (1, 1));
+            if i < warmup {
+                continue;
             }
+            let [ta, tb] = m.party_s;
+            let nonserver = m.read - m.server_wall;
+            let other = nonserver - m.reader_key - m.client_open;
+            let critical = m.read;
+            let times = [
+                m.read,
+                cpu,
+                ta,
+                tb,
+                m.server_wall,
+                critical,
+                m.reader_key,
+                m.client_open,
+                m.kem_work,
+                other,
+            ]
+            .map(|s| format!("{:.6}", s * 1000.0))
+            .join(",");
+            writeln!(out,"{name},{label},{},{slot},{},{},{threads},{},{},{},{setup_s:.6},{times},{},{},{},{}",
+                    i-warmup,cfg.mu,setup.len(),cfg.bytes,meta.row,meta.aux,m.up,m.down,m.read_rounds,m.checked).unwrap();
             out.flush().unwrap();
             if i >= warmup && ((i + 1 - warmup) % 10 == 0 || i + 1 == draws.len()) {
-                eprintln!(
-                    "{name} checked {}/{} queries per mode",
-                    i + 1 - warmup,
-                    count
-                );
+                eprintln!("{name} checked {}/{} queries", i + 1 - warmup, count);
             }
         }
     }

@@ -121,7 +121,13 @@ fn trace_args(cfg: &Config, a: &Args, n: usize) -> Args {
 
 // Hold at most one epoch of sampled writes. A public rebuild changes
 // version keys even when the surviving payloads are identical.
-fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec<Writes>)) {
+fn trace(
+    cfg: &Config,
+    a: &Args,
+    n: usize,
+    workers: Option<&rayon::ThreadPool>,
+    mut emit: impl FnMut(u32, Writes, Vec<Writes>),
+) {
     let d = trace_args(cfg, a, n);
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let wl = workload(&d, &mut rng);
@@ -133,14 +139,22 @@ fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec
     let mut state = ReplayState::after_setup(&wl, &mm);
     let (mut epoch, mut count) = (0, 0);
     let mut batches = vec![];
+    let mut opts = ReplayOpts::from_args(&d);
+    let mut docs = a.0.get("doc-out").map(|path| {
+        opts.search_every = d.u("b", 20);
+        doc_reads::ReplayReads::new(path, a, workers.expect("DocMap worker pool"))
+    });
     replay(
         &mut m,
         &wl,
         &kw,
-        &ReplayOpts::from_args(&d),
+        &opts,
         &mut state,
         &mut rng,
-        |e, _, _| {
+        |e, log, _| {
+            if let Some(reader) = &mut docs {
+                reader.observe(log, &e, count);
+            }
             if let Event::Action { act, .. } = e {
                 for batch in act.batches {
                     if n > 0 && count == n {
@@ -170,6 +184,9 @@ fn trace(cfg: &Config, a: &Args, n: usize, mut emit: impl FnMut(u32, Writes, Vec
         count > 0 && (n == 0 || count == n),
         "insufficient complete trace batches. Increase --max-events or decrease --b"
     );
+    if let Some(reader) = docs {
+        reader.finish();
+    }
     emit(epoch, setup, batches);
 }
 
@@ -397,6 +414,10 @@ pub fn run(args: &[String]) {
                     | "plan-only"
                     | "pilot-per-epoch"
                     | "bounded-waves"
+                    | "doc-out"
+                    | "doc-sizes"
+                    | "doc-trials"
+                    | "doc-buckets"
                     | "wave-progress"
                     | "val-every"
                     | "trace"
@@ -474,7 +495,7 @@ pub fn run(args: &[String]) {
                 && a.u("checks", 1) == 1 && cfg.schedule.rounds() == 14
         );
         let mut file = std::fs::File::create_new(path).expect("create new progress CSV");
-        writeln!(file,"epoch,mu,initial,batch,live,writes,kills,checked,write_rounds,setup_peak,buffer_peak,exhausted_peak,mark_peak,setup_s,write_s,read_s,elapsed_s").unwrap();
+        writeln!(file,"epoch,mu,initial,batch,live,writes,kills,checked,write_rounds,setup_peak,buffer_peak,exhausted_peak,mark_peak,setup_s,write_s,read_s,elapsed_s,read_mode,record_threads,read_server_wall_s").unwrap();
         file
     });
     let clock = Instant::now();
@@ -492,16 +513,18 @@ pub fn run(args: &[String]) {
             "use planning or per-epoch pilots on a complete three-way trace"
         );
     }
-    // The one-server PIR backend keeps its existing pool. Restrict the
-    // two-server pool to this evaluation, reusing it across rebuilds.
+    if a.b("doc-out") {
+        assert!(
+            a.b("trace") && !planning && pilot == 0,
+            "DocMap reads require a measured history replay"
+        );
+    }
+    // Share one bounded pool across ValMap, DocMap and one-server PIR.
     let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let threads = a.u(
-        "record-threads",
-        if cfg.full { available.min(96) } else { 1 },
-    );
+    let threads = a.u("record-threads", available.min(96));
     assert!(threads > 0, "--record-threads must be positive");
-    let workers = (!planning && variant != "one-server").then(|| {
-        eprintln!("two-server record workers={threads} available={available}");
+    let workers = (!planning).then(|| {
+        eprintln!("evaluation workers={threads} available={available}");
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|n| format!("record-{n}"))
@@ -542,7 +565,7 @@ pub fn run(args: &[String]) {
             "epoch,mu,initial,batches,writes,kills,naive_prefix,naive_status"
         )
         .unwrap();
-        trace(&cfg, &a, 0, |epoch, base, changes| {
+        trace(&cfg, &a, 0, None, |epoch, base, changes| {
             let mut epoch_cfg = cfg.clone();
             epoch_cfg.seed ^= u64::from(epoch) << 32;
             let (setup, batches) = inputs(&mut epoch_cfg, &a, base, changes);
@@ -570,7 +593,7 @@ pub fn run(args: &[String]) {
         });
         return;
     }
-    let header = "variant,status,workload,seed,mu,initial,live,batches,slots,writes,kills,s,t,kem,pir,payload_bytes,row_bytes,aux_rows,setup_s,write_s,probes,merges,write_rounds,owner_bytes,control_bytes,record_bytes,refreshes,refresh_s,kill_dpf_s,gc_inputs,gc_ands,gc_dealer_bytes,fp_triples,and64_triples,dabits,edabits,client_state_bytes,hint_delta_bytes,checked,read_rounds,read_up_bytes,read_down_bytes,read_server_s,read_s,epoch,wave_rounds_per_batch,field_dealer_bytes,record_threads";
+    let header = "variant,status,workload,seed,mu,initial,live,batches,slots,writes,kills,s,t,kem,pir,payload_bytes,row_bytes,aux_rows,setup_s,write_s,probes,merges,write_rounds,owner_bytes,control_bytes,record_bytes,refreshes,refresh_s,kill_dpf_s,gc_inputs,gc_ands,gc_dealer_bytes,fp_triples,and64_triples,dabits,edabits,client_state_bytes,hint_delta_bytes,checked,read_rounds,read_up_bytes,read_down_bytes,read_server_s,read_s,epoch,wave_rounds_per_batch,field_dealer_bytes,record_threads,read_mode,read_server_wall_s";
     let header = if a.b("bounded-waves") {
         format!("{header},setup_peak,buffer_peak,exhausted_peak,mark_peak")
     } else {
@@ -613,7 +636,7 @@ pub fn run(args: &[String]) {
                     assert!(done > 0 && m.checked == done && m.rounds == 14 * done);
                     writeln!(
                         file,
-                        "{epoch},{},{},{done},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        "{epoch},{},{},{done},{},{},{},{},{},{},{},{},{},{},{},{},{},concurrent,{threads},{}",
                         cfg.mu,
                         setup.len(),
                         batches[done - 1].live,
@@ -628,7 +651,8 @@ pub fn run(args: &[String]) {
                         m.setup,
                         m.write,
                         m.read,
-                        clock.elapsed().as_secs_f64()
+                        clock.elapsed().as_secs_f64(),
+                        m.server_wall
                     )
                     .unwrap();
                     file.flush().unwrap();
@@ -644,16 +668,11 @@ pub fn run(args: &[String]) {
                     );
                 }
             };
-            let result = match name {
+            let result = workers.as_ref().unwrap().install(|| match name {
                 "one-server" => drivers::one(&cfg, &setup, batches, &mut m, start, &mut progress),
-                _ => workers.as_ref().unwrap().install(|| {
-                    if name == "naive" {
-                        drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress)
-                    } else {
-                        drivers::waves(&cfg, &setup, batches, &mut m, start, &mut progress)
-                    }
-                }),
-            };
+                "naive" => drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress),
+                _ => drivers::waves(&cfg, &setup, batches, &mut m, start, &mut progress),
+            });
             let status = result.err().unwrap_or("ok");
             failed |= status != "ok";
             if status == "ok" {
@@ -729,11 +748,13 @@ pub fn run(args: &[String]) {
                         String::new()
                     },
                     m.field_dealer.to_string(),
+                    threads.to_string(),
                     if one {
-                        String::new()
+                        cfg.pir.clone()
                     } else {
-                        threads.to_string()
+                        "concurrent".into()
                     },
+                    m.server_wall.to_string(),
                 ];
                 if a.b("bounded-waves") {
                     fields.extend(
@@ -771,7 +792,7 @@ pub fn run(args: &[String]) {
     };
     let n = a.u("batches", if a.b("trace") { 0 } else { 1 });
     if a.b("trace") {
-        trace(&cfg, &a, n, &mut evaluate);
+        trace(&cfg, &a, n, workers.as_ref(), &mut evaluate);
     } else {
         assert!(n > 0);
         let (setup, raw) = synthetic(&cfg, a.f("load", 0.45), n);

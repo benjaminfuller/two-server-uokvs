@@ -1,5 +1,5 @@
 """Finite, upward-rounded upper bound on placement-buffer failure in one epoch.
-Python 3, standard library. See WAVE_BOUND.md for assumptions and exclusions.
+Python 3, standard library. See README.md for assumptions and exclusions.
 """
 from decimal import Decimal as D, localcontext, ROUND_CEILING
 from functools import lru_cache
@@ -124,6 +124,5 @@ def placement_bound(mu, pct=45):
                     buffer_56_upper=str(risk(Q)), meets_target=size is not None)
 
 
-if __name__ == "__main__":
-    for exponent in range(16, 26):
-        print(placement_bound(2**exponent))
+def schedule():
+    return [placement_bound(1 << e) for e in range(16, 26)]

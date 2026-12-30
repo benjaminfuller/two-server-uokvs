@@ -1,22 +1,11 @@
 #!/usr/bin/env bash
 # Full-size runs of the simulations and microbenchmarks for the two-server paper.
-# Usage:  ./run_server.sh            (full suite, including English history)
-#         BIG=1 ./run_server.sh      (larger DPF benchmarks within the full suite)
-#         ONLY=sim ./run_server.sh   (simulations only; ONLY=bench benchmarks only; ONLY=ring the landing-ring grid only;
-#                                     ONLY=mkse the 2PC walk checks and the MKSE benchmark on Enron)
-#         ONLY=compare ./run_server.sh  (original walk, owner BFS and wave model)
-#         ONLY=evaluate ./run_server.sh (three executed ValMap variants, synthetic)
-#         ONLY=enwiki-64 ./run_server.sh (bundled 64-article sample, no dump download)
-#         ONLY=enwiki-evaluate ./run_server.sh (execute all three on the last 20%)
-#         ONLY=enwiki ./run_server.sh   (unlimited three-way English history comparison)
-#         ONLY=enwiki-mkse ./run_server.sh (separate log and DocMap accounting)
-#         ./run_enwiki.sh              (download English history and compare all three)
 # Use traces/enwiki.tsv, ENWIKI_DUMP_DIR, or ENWIKI_DATE=YYYY-MM-01 for remote import.
 # The MKSE stage needs updatable-okvs (branch two-server-lib) checked out next to
 # this repository (../updatable-okvs) and the Enron data at ./data (DATA=...).
 # Results go to results/<host>-<date>/, one text file per experiment.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 TRACES=${TRACES:-traces}
 ENWIKI_TRACE=${ENWIKI_TRACE:-$TRACES/enwiki${ENWIKI_DATE:+-$ENWIKI_DATE}.tsv}
@@ -46,7 +35,7 @@ PY
     elif [[ "$ONLY" == mkse ]]; then
       return 0
     else
-      echo "Missing $ENWIKI_TRACE. Use ./run_enwiki.sh to download, or supply ENWIKI_DUMP_DIR or ENWIKI_DATE." >&2
+      echo "Missing $ENWIKI_TRACE. Use ./run.py suite enwiki to download, or supply ENWIKI_DUMP_DIR or ENWIKI_DATE." >&2
       return 2
     fi
     mkdir -p "$TRACES"

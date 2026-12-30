@@ -44,7 +44,18 @@ fn trace_materializes_only_the_live_prefix_and_queries_the_updated_tables() {
         ),
     )
     .unwrap();
+    let docs = path.with_extension("docmap.csv");
     let (r, log) = rows(&[
+        "--doc-out",
+        docs.to_str().unwrap(),
+        "--doc-trials",
+        "1",
+        "--doc-sizes",
+        "1,2",
+        "--doc-buckets",
+        "8",
+        "--record-threads",
+        "2",
         "--trace",
         path.to_str().unwrap(),
         "--b",
@@ -59,10 +70,22 @@ fn trace_materializes_only_the_live_prefix_and_queries_the_updated_tables() {
         "{log}"
     );
     assert!(log.contains("history replayed 2/2 events, halted=false"));
+    let results = fs::read_to_string(&docs).unwrap();
+    let samples: Vec<_> = results.lines().skip(1).map(|l| l.split(',').collect::<Vec<_>>()).collect();
+    assert_eq!(samples.len(), 2);
+    for (i, sample) in samples.iter().enumerate() {
+        assert_eq!(sample[0], "1");
+        assert_eq!(sample[3], (i + 1).to_string());
+        assert_eq!(&sample[7..10], &["concurrent", "2", "8"]);
+        assert_eq!(sample[5], sample[17]);
+    }
+    fs::remove_file(docs).unwrap();
     assert_eq!(r.len(), 3);
     for row in &r {
         assert_eq!(row[5..11], ["2", "3", "1", "31", "2", "1"]);
         assert_eq!(row[38..40], ["3", "1"]);
+        assert_eq!(row[47], "2");
+        assert_eq!(row[48], if row[0] == "one-server" { "frodo" } else { "concurrent" });
     }
     assert_eq!(r[0][21], "1"); // the original ring merged
     assert_eq!(r[1][22], "0");
@@ -84,7 +107,11 @@ fn default_eight_mark_controller_uses_one_field_layer_per_wave() {
     assert_eq!(wave[24], "6080000");
     assert_eq!(wave[26], "870");
     assert_eq!(wave[29..32], ["177283", "363920", "39099158"]);
-    assert_eq!(wave[45..], ["14", "4382712", "1"]);
+    assert_eq!(wave[45..47], ["14", "4382712"]);
+    let expected = std::thread::available_parallelism().map_or(1, usize::from).min(96);
+    assert_eq!(wave[47], expected.to_string());
+    assert_eq!(wave[48], "concurrent");
+    assert!(wave[49].parse::<f64>().unwrap() >= 0.0);
 }
 
 #[test]

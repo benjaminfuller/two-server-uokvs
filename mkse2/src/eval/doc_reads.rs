@@ -1,7 +1,7 @@
-//! Read the compact live DocMap at the 80% boundary. Search the actual
-//! index to obtain pointers, but time only retrieval of the document rows.
+//! Concurrent DocMap retrieval during history replay and on a static base.
+//! Time the retrieval of document rows after resolving the live pointers.
 use super::{read_only::process_seconds, *};
-use crate::reads::{BatchCode, Db, Mode};
+use crate::reads::{BatchCode, Db};
 use bench::dpf;
 use mkse::pir_backend::FrodoPir;
 use rand::seq::SliceRandom;
@@ -203,62 +203,44 @@ pub fn run(args: &[String]) {
         code.bytes()
     );
     let prg = dpf::Prg::new();
-    let modes = if a.b("parallel-only") {
-        &[Mode::Concurrent][..]
-    } else {
-        &[Mode::Serial, Mode::Isolated, Mode::Concurrent][..]
-    };
-    // One excluded warmup per execution mode, at the smallest size.
     let warm = cases.iter().min_by_key(|c| c.docs).unwrap();
-    for &mode in modes {
-        let (rows, _) = code.read_mode(&prg, &warm.rows, &mut StdRng::seed_from_u64(7), mode);
-        check(warm, &db, &rows, db.l);
-    }
+    let (rows, _) = code.read(&prg, &warm.rows, &mut StdRng::seed_from_u64(7));
+    check(warm, &db, &rows, db.l);
     for (i, c) in cases.iter().enumerate() {
-        let mut wire = None;
-        for j in 0..modes.len() {
-            let mode = modes[(i + j) % modes.len()];
-            let label = match mode {
-                Mode::Serial => "serial",
-                Mode::Isolated => "isolated",
-                Mode::Concurrent => "concurrent",
-            };
-            let mut coins = StdRng::seed_from_u64(5000 + i as u64);
-            let cpu = process_seconds();
-            let now = Instant::now();
-            let (rows, cost) = code.read_mode(&prg, &c.rows, &mut coins, mode);
-            let elapsed = now.elapsed().as_secs_f64() * 1e3;
-            let cpu = (process_seconds() - cpu) * 1e3;
-            check(c, &db, &rows, db.l);
-            assert_eq!(cost.keys, nonempty * cost.rounds);
-            assert_eq!(cost.rows_scanned, 3 * db.rows * cost.rounds);
-            let stats = (cost.rounds, cost.keys, cost.up_bytes, cost.down_bytes);
-            assert_eq!(*wire.get_or_insert(stats), stats);
-            writeln!(
-                out,
-                "{},{label},{nb},3,{},{},{},{},{},{},{elapsed:.6},{cpu:.6},{:.6},{:.6},{:.6},0,{}",
-                describe(c, &db, threads),
-                db.l,
-                cost.rounds,
-                cost.keys,
-                cost.rows_scanned,
-                cost.up_bytes,
-                cost.down_bytes,
-                cost.party_s[0] * 1e3,
-                cost.party_s[1] * 1e3,
-                cost.pair_wall_s * 1e3,
-                rows.len()
-            )
-            .unwrap();
-            out.flush().unwrap();
-            eprintln!(
-                "{} docs trial={} {label} {} rows {} passes {elapsed:.2}ms checked",
-                c.docs,
-                c.trial,
-                c.rows.len(),
-                cost.rounds
-            );
-        }
+        let label = "concurrent";
+        let mut coins = StdRng::seed_from_u64(5000 + i as u64);
+        let cpu = process_seconds();
+        let now = Instant::now();
+        let (rows, cost) = code.read(&prg, &c.rows, &mut coins);
+        let elapsed = now.elapsed().as_secs_f64() * 1e3;
+        let cpu = (process_seconds() - cpu) * 1e3;
+        check(c, &db, &rows, db.l);
+        assert_eq!(cost.keys, nonempty * cost.rounds);
+        assert_eq!(cost.rows_scanned, 3 * db.rows * cost.rounds);
+        writeln!(
+            out,
+            "{},{label},{nb},3,{},{},{},{},{},{},{elapsed:.6},{cpu:.6},{:.6},{:.6},{:.6},0,{}",
+            describe(c, &db, threads),
+            db.l,
+            cost.rounds,
+            cost.keys,
+            cost.rows_scanned,
+            cost.up_bytes,
+            cost.down_bytes,
+            cost.party_s[0] * 1e3,
+            cost.party_s[1] * 1e3,
+            cost.pair_wall_s * 1e3,
+            rows.len()
+        )
+        .unwrap();
+        out.flush().unwrap();
+        eprintln!(
+            "{} docs trial={} {label} {} rows {} passes {elapsed:.2}ms checked",
+            c.docs,
+            c.trial,
+            c.rows.len(),
+            cost.rounds
+        );
     }
     drop(code);
     if a.b("frodo") {
@@ -283,5 +265,150 @@ pub fn run(args: &[String]) {
                 c.docs
             );
         }
+    }
+}
+
+/// Shared by all placement variants. Sample only at complete edit boundaries
+/// where both the reference postings and the log include the same updates.
+pub(super) struct ReplayReads<'a> {
+    pool: &'a rayon::ThreadPool,
+    store: Option<crate::mkse::DocStore>,
+    output: std::io::BufWriter<std::fs::File>,
+    sizes: Vec<usize>,
+    buckets: usize,
+    trials: usize,
+    trial: usize,
+    last: usize,
+    coins: StdRng,
+}
+
+impl<'a> ReplayReads<'a> {
+    pub(super) fn new(path: &str, args: &Args, pool: &'a rayon::ThreadPool) -> Self {
+        let sizes = args.list("doc-sizes", "1,10,100,1000");
+        let trials = args.u("doc-trials", 5);
+        let buckets = args.u("doc-buckets", 4096);
+        assert!(trials > 0 && buckets >= 3 && !sizes.is_empty() && !sizes.contains(&0));
+        assert_eq!(sizes.len(), sizes.iter().collect::<HashSet<_>>().len());
+        let mut output =
+            std::io::BufWriter::new(std::fs::File::create_new(path).expect("fresh DocMap CSV"));
+        writeln!(output, "batch,appends,trial,docs,matches,rows,db_rows,mode,threads,buckets,passes,keys,rows_scanned,up_bytes,down_bytes,wall_ms,server_wall_ms,checked").unwrap();
+        Self {
+            pool,
+            store: None,
+            output,
+            sizes,
+            buckets,
+            trials,
+            trial: 0,
+            last: 0,
+            coins: StdRng::seed_from_u64(args.u("seed", 1) as u64 ^ 0xe4c),
+        }
+    }
+
+    pub(super) fn observe(&mut self, log: &MkseLog, event: &Event<'_>, batch: usize) {
+        if self.trial == self.trials {
+            return;
+        }
+        let pool = self.pool;
+        match event {
+            Event::Action { act, .. } => {
+                if let Some(store) = &mut self.store {
+                    if act.doc_compactions > 0 {
+                        pool.install(|| store.observe(log, act, &mut self.coins));
+                    } else {
+                        store.observe(log, act, &mut self.coins);
+                    }
+                }
+            }
+            Event::Search { refmm } if batch > self.last => {
+                pool.install(|| self.sample(log, refmm, batch));
+                self.last = batch;
+                self.trial += 1;
+                if self.trial == self.trials {
+                    // Release all replicas before constructing the encrypted ValMap.
+                    self.store = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sample(&mut self, log: &MkseLog, postings: &HashMap<String, Vec<u32>>, batch: usize) {
+        let threads = rayon::current_num_threads();
+        let width = log.cfg.doc_row_cipher_bytes();
+        assert_eq!(width, 1059);
+        let store = self.store.get_or_insert_with(|| {
+            crate::mkse::DocStore::new(log, width, self.buckets, 3, true, &mut self.coins)
+        });
+        let prg = dpf::Prg::new();
+        for &docs in &self.sizes {
+            // Select the closest sufficient frequency and use a seeded rank
+            // to break ties independently of HashMap iteration order.
+            let matches = postings
+                .values()
+                .map(Vec::len)
+                .filter(|&n| n >= docs)
+                .min()
+                .unwrap_or_else(|| panic!("no keyword matches {docs} documents"));
+            let mut words: Vec<_> = postings
+                .iter()
+                .filter(|(_, ids)| ids.len() == matches)
+                .collect();
+            words.sort_unstable_by_key(|(word, _)| *word);
+            let mut select = StdRng::seed_from_u64(8361 ^ docs as u64);
+            words.shuffle(&mut select);
+            let (word, ids) = words[self.trial % words.len()];
+            let answer = log.search(word);
+            let mut expected = ids.clone();
+            let mut actual = answer.ids.clone();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(expected, actual, "incorrect keyword results");
+            let chosen: HashSet<_> = expected
+                .choose_multiple(&mut select, docs)
+                .copied()
+                .collect();
+            let mut indices = Vec::new();
+            let mut offset = 0;
+            for (&id, &n) in answer.ids.iter().zip(&answer.doc_queries_per_doc) {
+                if chosen.contains(&id) {
+                    assert_eq!(n, log.docs[&id].nch as usize);
+                    for (j, &row) in answer.doc_queries[offset..offset + n].iter().enumerate() {
+                        let pos = store.index(row);
+                        let v = &store.db.row(pos)[uokvs::NONCE..];
+                        assert_eq!(&v[..4], &id.to_le_bytes());
+                        assert_eq!(&v[4..6], &(j as u16).to_le_bytes());
+                        indices.push(pos);
+                    }
+                }
+                offset += n;
+            }
+            assert_eq!(offset, answer.doc_queries.len());
+            assert_eq!(indices.len(), indices.iter().collect::<HashSet<_>>().len());
+            assert!(indices.len() >= docs);
+            let start = Instant::now();
+            let (rows, cost) = store.bc.read(&prg, &indices, &mut self.coins);
+            let wall = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(rows.len(), indices.len());
+            for (row, &pos) in rows.iter().zip(&indices) {
+                assert_eq!(row, store.db.row(pos));
+            }
+            assert_eq!(cost.rows_scanned, 3 * store.db.rows * cost.rounds);
+            writeln!(self.output,"{batch},{},{},{docs},{matches},{},{},concurrent,{threads},{},{},{},{},{},{},{wall:.6},{:.6},{}",
+                log.total_appends, self.trial, indices.len(), store.db.rows, self.buckets, cost.rounds, cost.keys,
+                cost.rows_scanned, cost.up_bytes, cost.down_bytes, cost.pair_wall_s*1000., rows.len()).unwrap();
+            self.output.flush().unwrap();
+            eprintln!(
+                "DocMap batch={batch} docs={docs} rows={} elapsed={wall:.2}ms checked",
+                rows.len()
+            );
+        }
+    }
+
+    pub(super) fn finish(self) {
+        assert_eq!(
+            self.trial, self.trials,
+            "not enough distinct edit checkpoints for DocMap samples"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use std::{collections::HashMap, process::Command};
 
 #[test]
-fn static_reads_match_across_modes_without_replay() {
+fn static_reads_match_across_layouts_without_replay() {
     let result = Command::new(env!("CARGO_BIN_EXE_mkse2"))
         .args([
             "read-only",
@@ -60,13 +60,11 @@ fn static_reads_match_across_modes_without_replay() {
             }
         }
     }
-    assert_eq!(seen.len(), 14);
+    assert_eq!(seen.len(), 6);
     for q in ["0", "1"] {
         assert!(seen.contains_key(&("one-server", "frodo", q)));
         for v in ["waves", "naive"] {
-            for mode in ["serial", "isolated", "concurrent"] {
-                assert!(seen.contains_key(&(v, mode, q)));
-            }
+            assert!(seen.contains_key(&(v, "concurrent", q)));
         }
     }
 }
