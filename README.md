@@ -8,6 +8,9 @@ system on Enron and Wikipedia.
 
 ## Build and run
 
+For [parallel DocMap reads](DOCMAP.md) on both cached English Wikipedia traces,
+run `./run_docmap.py --dataset both --threads 96`.
+
 For the [read-only ValMap comparison](READS.md) on both cached traces,
 run `./run_reads.py --dataset both`. It checks all three layouts on the 1%
 sample and four waves on full English Wikipedia without replaying updates.

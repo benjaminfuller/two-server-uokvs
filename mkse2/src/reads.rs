@@ -2,6 +2,7 @@
 //! and cuckoo batch codes for document retrieval.
 
 mod parallel;
+use rayon::prelude::*;
 use bench::dpf;
 use rand::{rngs::StdRng, Rng};
 use std::time::Instant;
@@ -143,21 +144,38 @@ fn h(x: u64) -> u64 {
 impl BatchCode {
     pub fn new(db: &Db, nb: usize, w: usize) -> BatchCode {
         let mut bc = BatchCode::empty(nb, w, db.l);
+        // Build the index before materializing the replicas. Growing each
+        // bucket geometrically wastes tens of GiB at Wikipedia scale.
+        bc.slots.reserve_exact(db.rows);
         for x in 0..db.rows {
-            bc.push(db.row(x));
+            bc.index_next(x);
         }
+        bc.data.par_iter_mut().zip(&bc.members).for_each(|(bucket, ids)| {
+            *bucket = Db::new(ids.len(), db.l);
+            for (dst, &src) in ids.iter().enumerate() {
+                bucket.set(dst, db.row(src));
+            }
+        });
         bc
     }
 
     /// A batch code with no rows yet (rows of `l` bytes).
     pub fn empty(nb: usize, w: usize, l: usize) -> BatchCode {
-        assert!(nb >= w);
+        assert!(w > 0 && nb >= w);
         BatchCode { w, nb, members: vec![Vec::new(); nb], slots: Vec::new(), data: (0..nb).map(|_| Db::new(0, l)).collect() }
     }
 
     /// Append the next row (row number = rows so far) to its w buckets.
     pub fn push(&mut self, v: &[u8]) -> usize {
         let x = self.slots.len();
+        self.index_next(x);
+        for &(b, pos) in &self.slots[x] {
+            assert_eq!(self.data[b].push(v), pos);
+        }
+        x
+    }
+
+    fn index_next(&mut self, x: usize) {
         let mut bs: Vec<usize> = Vec::with_capacity(self.w);
         let mut i = 0u64;
         while bs.len() < self.w {
@@ -170,13 +188,12 @@ impl BatchCode {
         let sl: Vec<(usize, usize)> = bs
             .iter()
             .map(|&b| {
+                let p = self.members[b].len();
                 self.members[b].push(x);
-                let p = self.data[b].push(v);
                 (b, p)
             })
             .collect();
         self.slots.push(sl);
-        x
     }
 
     pub fn rows(&self) -> usize {
@@ -202,13 +219,13 @@ impl BatchCode {
             let mut cur = x;
             let mut placed = false;
             for _ in 0..200 {
-                let bs: Vec<usize> = self.slots[cur].iter().map(|s| s.0).collect();
-                if let Some(&b) = bs.iter().find(|&&b| owner[b].is_none()) {
+                let bs = &self.slots[cur];
+                if let Some(&(b, _)) = bs.iter().find(|&&(b, _)| owner[b].is_none()) {
                     owner[b] = Some(cur);
                     placed = true;
                     break;
                 }
-                let b = bs[rng.gen_range(0..bs.len())];
+                let b = bs[rng.gen_range(0..bs.len())].0;
                 cur = owner[b].replace(cur).unwrap();
             }
             if !placed {
@@ -220,42 +237,74 @@ impl BatchCode {
 
     /// Read `idx` (duplicates allowed). Every round queries every bucket.
     pub fn read(&self, prg: &dpf::Prg, idx: &[usize], rng: &mut StdRng) -> (Vec<Vec<u8>>, ReadCost) {
-        let mut want: Vec<usize> = idx.to_vec();
-        want.sort_unstable();
-        want.dedup();
-        let mut got: std::collections::HashMap<usize, Vec<u8>> = std::collections::HashMap::new();
+        self.read_mode(prg, idx, rng, Mode::Concurrent)
+    }
+
+    pub(crate) fn read_mode(
+        &self, prg: &dpf::Prg, idx: &[usize], rng: &mut StdRng, mode: Mode,
+    ) -> (Vec<Vec<u8>>, ReadCost) {
+        let mut todo = idx.to_vec();
+        todo.sort_unstable();
+        todo.dedup();
+        let mut got = std::collections::HashMap::with_capacity(todo.len());
         let mut cost = ReadCost::default();
-        let mut todo = want;
         while !todo.is_empty() {
             cost.rounds += 1;
             let (owner, left) = self.assign(&todo, rng);
-            let (mut t0, mut t1) = (0.0, 0.0);
-            for b in 0..self.nb {
-                let d = &self.data[b];
+            // Client work in public bucket order. Include dummies for all
+            // nonempty buckets and keep the two parties' input keys separate.
+            let mut buckets = Vec::with_capacity(self.nb);
+            let mut requests = Vec::with_capacity(self.nb);
+            for (b, d) in self.data.iter().enumerate() {
                 if d.rows == 0 {
-                    continue; // an empty bucket (its size is public): nothing to query
+                    continue;
                 }
-                let nbits = d.nbits();
                 let pos = match owner[b] {
                     Some(x) => self.slots[x].iter().find(|s| s.0 == b).unwrap().1,
                     None => rng.gen_range(0..d.rows),
                 };
-                let (k0, k1) = dpf::keygen(prg, pos as u64, &[], nbits, rng);
-                let t = Instant::now();
-                let a0 = dpf::eval_read(prg, &k0, &d.data, d.l);
-                t0 += t.elapsed().as_secs_f64();
-                let t = Instant::now();
-                let a1 = dpf::eval_read(prg, &k1, &d.data, d.l);
-                t1 += t.elapsed().as_secs_f64();
+                requests.push((pos as u64, d.nbits(), dpf::KeyCoins::draw(rng)));
+                buckets.push(b);
                 cost.keys += 1;
                 cost.rows_scanned += d.rows;
-                cost.up_bytes += 2 * key_bytes(nbits);
+                cost.up_bytes += 2 * key_bytes(d.nbits());
                 cost.down_bytes += 2 * d.l as u64;
-                if let Some(x) = owner[b] {
-                    got.insert(x, a0.iter().zip(&a1).map(|(p, q)| p ^ q).collect());
+            }
+            let make = |(pos, bits, coins)| dpf::keygen_with_coins(prg, pos, &[], bits, coins);
+            let (left_keys, right_keys): (Vec<_>, Vec<_>) = if mode == Mode::Serial {
+                requests.into_iter().map(make).unzip()
+            } else {
+                requests.into_par_iter().map(make).unzip()
+            };
+            let eval = |party: &[dpf::Key]| {
+                let start = Instant::now();
+                let answers: Vec<Vec<u8>> = if mode == Mode::Serial {
+                    buckets.iter().zip(party).map(|(&b, k)| {
+                        let d = &self.data[b];
+                        dpf::eval_read(prg, k, &d.data, d.l)
+                    }).collect()
+                } else {
+                    buckets.par_iter().zip_eq(party).map(|(&b, k)| {
+                        parallel::bucket(prg, k, &self.data[b])
+                    }).collect()
+                };
+                (answers, start.elapsed().as_secs_f64())
+            };
+            let start = Instant::now();
+            let ((a, t0), (z, t1)) = match mode {
+                Mode::Concurrent => rayon::join(|| eval(&left_keys), || eval(&right_keys)),
+                _ => (eval(&left_keys), eval(&right_keys)),
+            };
+            cost.pair_wall_s += start.elapsed().as_secs_f64();
+            cost.party_s[0] += t0;
+            cost.party_s[1] += t1;
+            cost.server_s += (t0 + t1) / 2.0;
+            for ((b, mut x), y) in buckets.into_iter().zip(a).zip(z) {
+                if let Some(i) = owner[b] {
+                    parallel::xor(&mut x, &y);
+                    got.insert(i, x);
                 }
             }
-            cost.server_s += (t0 + t1) / 2.0;
             todo = left;
         }
         (idx.iter().map(|x| got[x].clone()).collect(), cost)
@@ -305,5 +354,58 @@ mod tests {
         bc.set(5, &v);
         let (r, _) = bc.read(&prg, &[5], &mut rng);
         assert_eq!(&r[0][..], db.row(5));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    #[test]
+    fn parallel_docmap_preserves_transcript_and_rows() {
+        let prg = dpf::Prg::new();
+        for (n, buckets) in [(3, 32), (71, 8), (701, 4)] {
+            let mut db = Db::new(n, 1059);
+            let mut rng = StdRng::seed_from_u64(83);
+            rng.fill(db.data.as_mut_slice());
+            let mut bc = BatchCode::new(&db, buckets, 3);
+            let mut dynamic = BatchCode::empty(buckets, 3, 1059);
+            for i in 0..n {
+                dynamic.push(db.row(i));
+            }
+            assert_eq!(bc.slots, dynamic.slots);
+            assert_eq!(bc.members, dynamic.members);
+            let changed = vec![31u8; 1059];
+            db.set(0, &changed);
+            bc.set(0, &changed);
+            assert_eq!(bc.push(&changed), db.push(&changed));
+            let mut idx: Vec<_> = (0..n.min(23)).rev().collect();
+            idx.extend([n, 0, n, n - 1]);
+            let occupied = bc.data.iter().filter(|d| d.rows > 0).count();
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let mut baseline = None;
+                for mode in [Mode::Serial, Mode::Isolated, Mode::Concurrent] {
+                    let mut coins = StdRng::seed_from_u64(19);
+                    let (rows, cost) = pool.install(|| bc.read_mode(&prg, &idx, &mut coins, mode));
+                    for (row, &i) in rows.iter().zip(&idx) {
+                        assert_eq!(row, db.row(i));
+                    }
+                    assert_eq!(rows.len(),idx.len());
+                    assert_eq!(cost.keys, occupied * cost.rounds);
+                    assert_eq!(cost.rows_scanned, 3 * db.rows * cost.rounds);
+                    assert_eq!(cost.down_bytes, (cost.keys * 2 * db.l) as u64);
+                    if n > 3 {
+                        assert!(cost.rounds > 1);
+                    }
+                    let stats = (cost.keys, cost.rounds, cost.up_bytes, cost.down_bytes, coins.r#gen::<u64>());
+                    assert_eq!(*baseline.get_or_insert(stats), stats);
+                }
+            }
+            let (empty, cost) = bc.read(&prg, &[], &mut rng);
+            assert!(empty.is_empty());
+            assert_eq!(cost.rounds, 0);
+        }
     }
 }

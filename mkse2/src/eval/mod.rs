@@ -1,5 +1,6 @@
 //! Executed ValMap comparison. Unlike the inexpensive placement sweep,
 //! every measured write reaches the serialized database used for searches.
+pub mod doc_reads;
 mod drivers;
 mod field;
 mod gc;

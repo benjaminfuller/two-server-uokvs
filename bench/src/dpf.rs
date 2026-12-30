@@ -79,15 +79,29 @@ pub struct Key {
     pub final_cw: Vec<u8>,
 }
 
+/// Fresh root seeds for a single key pair. Drawing these in order lets
+/// clients parallelize independent requests without changing the RNG stream.
+pub struct KeyCoins(u128, u128);
+
+impl KeyCoins {
+    pub fn draw(rng: &mut impl RngCore) -> Self {
+        let mut root = || {
+            let mut b = [0u8; 16];
+            rng.fill_bytes(&mut b);
+            u128::from_le_bytes(b) & !1
+        };
+        Self(root(), root())
+    }
+}
+
 /// Generate keys for the point function alpha -> beta on a domain of 2^nbits.
 /// An empty beta gives a bit-output DPF: t0 xor t1 at a leaf is [x == alpha].
 pub fn keygen(prg: &Prg, alpha: u64, beta: &[u8], nbits: u32, rng: &mut impl RngCore) -> (Key, Key) {
-    let rnd = |rng: &mut dyn RngCore| {
-        let mut b = [0u8; 16];
-        rng.fill_bytes(&mut b);
-        u128::from_le_bytes(b) & !1
-    };
-    let (mut s0, mut s1) = (rnd(rng), rnd(rng));
+    keygen_with_coins(prg, alpha, beta, nbits, KeyCoins::draw(rng))
+}
+
+pub fn keygen_with_coins(prg: &Prg, alpha: u64, beta: &[u8], nbits: u32, coins: KeyCoins) -> (Key, Key) {
+    let KeyCoins(mut s0, mut s1) = coins;
     let (init0, init1) = (s0, s1);
     let (mut t0, mut t1) = (0u8, 1u8);
     let mut cw = Vec::with_capacity(nbits as usize);

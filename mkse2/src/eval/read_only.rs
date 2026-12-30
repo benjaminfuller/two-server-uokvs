@@ -2,7 +2,7 @@
 use super::*;
 use crate::reads::Mode;
 
-fn process_seconds() -> f64 {
+pub(super) fn process_seconds() -> f64 {
     let mut t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

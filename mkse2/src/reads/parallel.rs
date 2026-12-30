@@ -8,7 +8,7 @@ const TILE_BITS: usize = 9;
 const TILE: usize = 1 << TILE_BITS;
 
 #[inline]
-fn xor(dst: &mut [u8], src: &[u8]) {
+pub(super) fn xor(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     let (head, tail) = dst.as_chunks_mut::<64>();
     let (data, rest) = src.as_chunks::<64>();
@@ -37,6 +37,21 @@ fn tile_bits(prg: &dpf::Prg, key: &dpf::Key, tile: usize) -> Vec<u8> {
         final_cw: Vec::new(),
     };
     dpf::eval_leaves(prg, &sub).1
+}
+
+// DocMap already has many independent buckets. Stay within a single
+// worker here and bound scratch space to one subtree, even for large buckets.
+pub(super) fn bucket(prg: &dpf::Prg, key: &dpf::Key, db: &Db) -> Vec<u8> {
+    let mut out = vec![0; db.l];
+    for (i, tile) in db.data.chunks(TILE * db.l).enumerate() {
+        let bits = tile_bits(prg, key, i);
+        for (row, bit) in tile.chunks_exact(db.l).zip(bits) {
+            if bit != 0 {
+                xor(&mut out, row);
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn answer(prg: &dpf::Prg, keys: &[dpf::Key], db: &Db) -> Vec<Vec<u8>> {
@@ -96,6 +111,10 @@ mod tests {
                         .map(|&i| dpf::keygen(&prg, i as u64, &[], db.nbits(), &mut rng))
                         .unzip();
                     for keys in [&left, &right] {
+                        assert_eq!(
+                            bucket(&prg, &keys[0], &db),
+                            dpf::eval_read(&prg, &keys[0], &db.data, db.l)
+                        );
                         assert_eq!(
                             answer(&prg, keys, &db),
                             dpf::eval_read_multi(&prg, keys, &db.data, db.l)

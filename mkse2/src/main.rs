@@ -51,17 +51,18 @@ fn wcfg(a: &HashMap<String, String>, mu: usize) -> WCfg {
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     let cmd = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-    let a = if matches!(cmd, "mkse" | "evaluate" | "read-only") { HashMap::new() } else { args(argv.get(2..).unwrap_or(&[])) };
+    let a = if matches!(cmd, "mkse" | "evaluate" | "read-only" | "doc-reads") { HashMap::new() } else { args(argv.get(2..).unwrap_or(&[])) };
     match cmd {
         "walk-check" => walk_check(&a),
         "walk-bench" => walk_bench(&a),
         "compare" => compare::run(&a),
+        "doc-reads" => mkse2::eval::doc_reads::run(&argv[2..]),
         "read-only" => mkse2::eval::read_only::run(&argv[2..]),
         "evaluate" => mkse2::eval::run(&argv[2..]),
         "mkse" => mkse2::mkse::run(argv.get(2..).unwrap_or(&[])),
         _ => {
             eprintln!(
-                "usage: mkse2 <walk-check|walk-bench|compare> [key=value ...] | mkse2 <mkse|evaluate|read-only> [--flag value ...]\n\
+                "usage: mkse2 <walk-check|walk-bench|compare> [key=value ...] | mkse2 <mkse|evaluate|read-only|doc-reads> [--flag value ...]\n\
                  read-only --trace FILE --mu 262144 --threads 96 --queries 100 --warmup 5 --out FILE\n\
                  evaluate --variant all|naive|one-server|waves [--wave-rounds 14|10|18] [--record-threads N] [--naive-batches N --one-batches N --matched-out FILE] [--plan-only | --pilot-per-epoch N] --mu 128 --batches 1 --checks 1 --bytes 8157 --kem scalar|class-group --pir frodo|spiral [--trace FILE --build-frac 0.8 --doc-spare 0.2 --b 20 --theta 1 --batches 0] [--out FILE]\n\
                  compare: variant=all|naive|one-server|waves mu=1024 load=0.45 batches=2 seed=1 L=256 one_s=4\n\
