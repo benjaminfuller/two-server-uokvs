@@ -67,6 +67,36 @@ def reads(path):
          f"{float(r['down_bytes'])/1e6:.4f}"] for r in rows])
 
 
+def rebuild(root):
+    with (root / "rebuild-summary.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    lines = []
+    for scope, title in (("matched", "Same updates"), ("measured", "All measured batches, unequal lengths")):
+        group = [r for r in rows if r["scope"] == scope]
+        if not group and scope == "measured":
+            continue
+        if len(group) != 3 or {r["variant"] for r in group} != {"naive", "one-server", "optimized"}:
+            raise ValueError("incomplete rebuild summary")
+        lines += table(title, ["ValMap", "Batches", "Initial s", "Rebuilds", "Rebuild s",
+                               "Write ms/batch", "Write + rebuild ms/batch", "Read ms", "Total s"], [
+            [r["variant"], r["batches"], f"{float(r['initial_s']):.3f}", r["rebuilds"],
+             *(f"{float(r[k]):.3f}" for k in ("rebuild_s", "write_ms", "write_with_rebuild_ms",
+                                               "read_ms", "total_s"))] for r in group])
+        opt = next(r for r in group if r["variant"] == "optimized")
+        lines += [f"Optimized placement took four exchanges per ordinary batch and "
+                  f"{int(opt['rebuild_rounds']):,} additional exchanges for rebuilds, "
+                  f"averaging {float(opt['amortized_rounds']):.2f} per batch. "
+                  f"Rebuilds required {int(opt['rebuild_owner_bytes']):,} owner bytes and "
+                  f"{int(opt['rebuild_control_bytes']):,} interserver bytes before framing. "
+                  f"Peak buffer use including setup was {opt['buffer_peak']}/56.", ""]
+    lines += ["The amortized write column includes every encrypted ValMap rebuild after setup. "
+              "Total time adds initial setup and one checked ValMap read per batch. "
+              "Local timings exclude network delays, shared history processing, folding postings, "
+              "common input derivation and verification of the rebuilt snapshot. "
+              "Exchanges and traffic are protocol counts. DocMap is measured once across layouts.", ""]
+    return lines + reads(root / "rebuild" / "docmap-summary.csv")
+
+
 def section(root):
     if not root.is_dir():
         raise ValueError(f"missing results directory {root}")
@@ -80,6 +110,8 @@ def section(root):
                   f"{', '.join(run['completed']) or 'none'}.", ""]
         if pending:
             lines += ["Pending stages include " + ", ".join(pending) + ".", ""]
+        if run["stages"] == ["rebuild"]:
+            return lines if pending else lines + rebuild(root)
     for name, fn, filename in (("baseline", matched, "matched.csv"),
                                ("continuous", continuous, "summary.json")):
         folder = root / name if (root / name).is_dir() else root

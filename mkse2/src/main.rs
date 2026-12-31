@@ -65,7 +65,7 @@ fn main() {
             eprintln!(
                 "usage: mkse2 <walk-check|walk-bench|compare> [key=value ...] | mkse2 <mkse|evaluate|read-only|doc-reads> [--flag value ...]\n\
                  read-only --trace FILE --mu 262144 --threads 96 --queries 100 --warmup 5 --out FILE\n\
-                 evaluate --variant all|naive|one-server|waves [--wave-rounds 14|10|18] [--record-threads N] [--naive-batches N --one-batches N --matched-out FILE] [--plan-only | --pilot-per-epoch N] --mu 128 --batches 1 --checks 1 --bytes 8157 --kem scalar|class-group --pir frodo|spiral [--trace FILE --build-frac 0.8 --doc-spare 0.2 --b 20 --theta 1 --batches 0] [--out FILE]\n\
+                 evaluate --variant all|naive|one-server|waves|optimized|rebuild [--optimized-capacity L] [--wave-rounds 14|10|18] [--record-threads N] [--naive-batches N --one-batches N --matched-out FILE] [--plan-only | --pilot-per-epoch N] --mu 128 --batches 1 --checks 1 --bytes 8157 --kem scalar|class-group --pir frodo|spiral [--trace FILE --build-frac 0.8 --doc-spare 0.2 --b 20 --theta 1 --batches 0] [--out FILE]\n\
                  compare: variant=all|naive|one-server|waves mu=1024 load=0.45 batches=2 seed=1 L=256 one_s=4\n\
                  walk-check: mu=512 s=8 alpha=10 t=8 sigma=32 r=1 B=8 productive=0 merge_walks=1 load=0.45 ops=3000 kill=0.4 dummy=0.2 seed=1\n\
                  prep-bench: fp=76247 and64=51420 dabits=21475 edabits=2776 check=0 seed=1 [csv=FILE]\n\

@@ -7,6 +7,7 @@ mod gc;
 mod hybrid;
 #[cfg(feature = "class-group")]
 mod kem;
+mod optimized;
 pub mod read_only;
 mod records;
 mod wave;
@@ -109,7 +110,7 @@ fn trace_args(cfg: &Config, a: &Args, n: usize) -> Args {
     ] {
         d.0.insert(k.into(), v.to_string());
     }
-    if a.b("bounded-waves") {
+    if a.b("bounded-waves") || matches!(a.s("variant", "all").as_str(), "optimized" | "rebuild") {
         // Separate DocMap repacks from ValMap rebuilds. Pending postings
         // cannot outnumber log appends between scheduled rebuilds.
         let period = a.u("val-every", 1_000_000);
@@ -348,6 +349,9 @@ fn inputs(cfg: &mut Config, a: &Args, setup: Writes, raw: Vec<Writes>) -> (Vec<V
 #[derive(Default, Clone)]
 struct Metrics {
     setup: f64,
+    setup_rounds: usize,
+    setup_control: usize,
+    setup_owner: usize,
     write: f64,
     read: f64,
     server: f64,
@@ -405,6 +409,7 @@ pub fn run(args: &[String]) {
                     | "kem"
                     | "pir"
                     | "t"
+                    | "optimized-capacity"
                     | "one-s"
                     | "wave-rounds"
                     | "record-threads"
@@ -474,8 +479,23 @@ pub fn run(args: &[String]) {
     let variant = a.s("variant", "all");
     assert!(matches!(
         variant.as_str(),
-        "all" | "one-server" | "naive" | "waves"
+        "all" | "one-server" | "naive" | "waves" | "optimized" | "rebuild"
     ));
+    let deferred = matches!(variant.as_str(), "optimized" | "rebuild");
+    let third = if deferred { "optimized" } else { "waves" };
+    if deferred {
+        assert!(
+            a.b("mu")
+                && a.b("optimized-capacity")
+                && !a.b("bounded-waves")
+                && !a.b("wave-rounds")
+                && !a.b("plan-only")
+                && !a.b("pilot-per-epoch"),
+            "specify --mu and --optimized-capacity for deferred placement"
+        );
+    } else {
+        assert!(!a.b("optimized-capacity"));
+    }
     if a.b("bounded-waves") {
         assert!(
             a.b("trace")
@@ -547,7 +567,10 @@ pub fn run(args: &[String]) {
     let common = caps[0].min(caps[1]);
     let mut completed = 0usize;
     let mut matched = if a.b("matched-out") {
-        assert_eq!(variant, "all", "matched output requires all variants");
+        assert!(
+            matches!(variant.as_str(), "all" | "rebuild"),
+            "matched output requires a comparison"
+        );
         let path = a.s("matched-out", "");
         assert_ne!(path, a.s("out", ""), "use separate output paths");
         Some(std::fs::File::create_new(path).expect("create fresh matched output"))
@@ -599,6 +622,13 @@ pub fn run(args: &[String]) {
     } else {
         header.to_owned()
     };
+    let header = if deferred {
+        format!(
+            "{header},setup_peak,buffer_peak,exhausted_peak,physical_initial,physical_final,setup_rounds,setup_control_bytes,setup_owner_bytes"
+        )
+    } else {
+        header
+    };
     writeln!(out, "{header}").unwrap();
     if let Some(file) = &mut matched {
         writeln!(file, "{header}").unwrap();
@@ -616,8 +646,19 @@ pub fn run(args: &[String]) {
         // Size the table from the whole epoch, including any suffix skipped
         // by the slower baselines. All variants reuse the same input objects.
         let common_len = common.saturating_sub(completed).min(batches.len());
-        for (name, limit) in ["naive", "one-server", "waves"].into_iter().zip(caps) {
-            if completed >= limit || (variant != "all" && variant != name) {
+        let capacity = a.u("optimized-capacity", 0);
+        if deferred {
+            assert!(
+                capacity >= setup.len()
+                    && capacity % K == 0
+                    && capacity + K * batches.len() <= cfg.mu * 45 / 100,
+                "epoch {epoch} violates the padded capacity or 45% load cap"
+            );
+        }
+        for (name, limit) in ["naive", "one-server", third].into_iter().zip(caps) {
+            if completed >= limit
+                || (!matches!(variant.as_str(), "all" | "rebuild") && variant != name)
+            {
                 continue;
             }
             let batches = &batches[..(limit - completed).min(batches.len())];
@@ -671,6 +712,16 @@ pub fn run(args: &[String]) {
             let result = workers.as_ref().unwrap().install(|| match name {
                 "one-server" => drivers::one(&cfg, &setup, batches, &mut m, start, &mut progress),
                 "naive" => drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress),
+                "optimized" => optimized::run(
+                    &cfg,
+                    epoch,
+                    capacity,
+                    &setup,
+                    batches,
+                    &mut m,
+                    start,
+                    &mut progress,
+                ),
                 _ => drivers::waves(&cfg, &setup, batches, &mut m, start, &mut progress),
             });
             let status = result.err().unwrap_or("ok");
@@ -692,6 +743,7 @@ pub fn run(args: &[String]) {
                     .flat_map(|b| &b.ops)
                     .filter(|op| op.kill.is_some())
                     .count();
+                let optimized = name == "optimized";
                 let mut fields = vec![
                     name.to_string(),
                     status.into(),
@@ -709,8 +761,14 @@ pub fn run(args: &[String]) {
                     real.to_string(),
                     kills.to_string(),
                     (if one { cfg.one_s } else { S }).to_string(),
-                    (if one { 0 } else { cfg.t }).to_string(),
-                    if one { "none".into() } else { kem.clone() },
+                    (if one || optimized { 0 } else { cfg.t }).to_string(),
+                    if one {
+                        "none".into()
+                    } else if optimized {
+                        "aes-256-gcm".into()
+                    } else {
+                        kem.clone()
+                    },
                     if one { cfg.pir.clone() } else { "dpf".into() },
                     cfg.bytes.to_string(),
                     m.row.to_string(),
@@ -744,6 +802,8 @@ pub fn run(args: &[String]) {
                     epoch.to_string(),
                     if name == "waves" {
                         cfg.schedule.rounds().to_string()
+                    } else if optimized {
+                        "4".into()
                     } else {
                         String::new()
                     },
@@ -761,6 +821,27 @@ pub fn run(args: &[String]) {
                         [m.setup_peak, m.buffer_peak, m.exhausted_peak, m.mark_peak].map(|n| {
                             if name == "waves" {
                                 n.to_string()
+                            } else {
+                                String::new()
+                            }
+                        }),
+                    );
+                }
+                if deferred {
+                    fields.extend(
+                        [
+                            m.setup_peak,
+                            m.buffer_peak,
+                            m.exhausted_peak,
+                            capacity,
+                            capacity + K * batches.len(),
+                            m.setup_rounds,
+                            m.setup_control,
+                            m.setup_owner,
+                        ]
+                        .map(|v| {
+                            if optimized {
+                                v.to_string()
                             } else {
                                 String::new()
                             }

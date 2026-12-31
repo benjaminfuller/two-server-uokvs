@@ -1,7 +1,53 @@
 # Two-server UOKVS experiments
 
-Run the Wikipedia update and read experiments on a 96-core host from the
-repository root.
+## Four exchanges between rebuilds
+
+To compare the original naïve walk, optimized placement and one-server UOKVS
+on the cached 1% English Wikipedia history, run
+
+```sh
+./run.py rebuild --threads 96
+```
+
+The runner checks the sample digest and never starts a download. Use
+`--trace PATH` to point to the same TSV elsewhere. For a short check,
+`./run.py rebuild --smoke --threads 8` forces one rebuild on 64 bundled
+articles. The fixture has a shorter epoch and does not use the sample's
+numerical overflow bound.
+
+We start with the first 80% of edits. The remaining edits give 11,437
+complete batches. All three layouts receive the same updates and queries.
+Each batch includes a verified parallel ValMap lookup. Parallel DocMap trials
+share this replay. There is no wall-clock cutoff or pilot. To limit only
+the walk, add `--naive-batches 1000` or another cap. The report compares
+equal prefixes and gives the longer runs separately.
+
+Every million appends the owner folds the posting lists. We rebuild each
+encrypted ValMap from the resulting chunks. For optimized placement we
+shuffle and pad each snapshot to 83,886 entries in 262,144 buckets.
+Between snapshots all 31 slots consume space, even a replacement or filler.
+The owner tracks live versions. The servers see the physical moves and
+receive no retirement requests. An old key can still read a retired
+version during the epoch. Each read requests eight positions and the
+56-row buffer in one round.
+
+See `results/enwiki-rebuild-*/report.md` and `rebuild-summary.csv`.
+`rebuild/{comparison,matched}.csv` gives the individual epochs. The
+amortized write time counts each of the 11 later setups exactly once.
+Total ValMap time also counts initialization and reads. For optimized
+placement, each rebuild takes 2,706 sequential groups of four exchanges,
+giving 14.41 exchanges per ordinary batch including rebuilds. The initial
+setup and owner submissions are separate. The report counts traffic and
+rounds analytically and measures local work with a single replicated
+database image. It excludes network latency, shared trace processing
+(including folding postings and common input derivation), and the
+additional check of every optimized snapshot entry. The benchmark uses
+reproducible seeds and keeps reference data locally. It implements the
+owner-supplied snapshot construction, with no private server compaction.
+
+## Reproducing the earlier 14-round experiments
+
+Run the earlier Wikipedia update and read experiments from the repository root.
 
 ```sh
 ./run.py paper --threads 96

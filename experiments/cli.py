@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from . import bounds, common, datasets, docmap, replay, report, subset, sweep, valmap
+from . import bounds, common, datasets, docmap, rebuild, replay, report, subset, sweep, valmap
 
 READS = {"valmap": valmap, "docmap": docmap}
 STAGES = ("baseline", "continuous")
@@ -77,6 +77,7 @@ def parser():
     for name, description in (
         ("smoke", "check updates and parallel reads on 64 bundled articles"),
         ("paper", "compare layouts on 1% and replay full history with parallel reads"),
+        ("rebuild", "compare naive, optimized and one-server on 1% with rebuilds"),
         ("prepare", "resume history preparation and select the 1% sample"),
         ("valmap", "diagnose ValMap reads on a cached base"),
         ("docmap", "diagnose DocMap reads on a cached base"),
@@ -89,6 +90,14 @@ def parser():
         cmd = sub.add_parser(name, help=description.replace("%", "%%"), description=description)
         if name in ("paper", "smoke", *READS):
             experiment_options(cmd, name)
+        elif name == "rebuild":
+            cmd.add_argument("--threads", type=positive, default=96)
+            cmd.add_argument("--naive-batches", type=positive, help="cap the walk and report the matched prefix")
+            cmd.add_argument("--dry-run", action="store_true", help="print plan without reading inputs or building")
+            sources = cmd.add_mutually_exclusive_group()
+            sources.add_argument("--smoke", action="store_true", help="exercise one rebuild on 64 articles")
+            sources.add_argument("--trace", type=Path, help="path to the cached 1%% TSV")
+            cmd.set_defaults(launch=rebuild.launch)
         elif name == "prepare":
             cmd.add_argument("--check", action="store_true", help="check range reuse without importing")
         elif name == "report":
