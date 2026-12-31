@@ -415,6 +415,7 @@ pub fn run(args: &[String]) {
                     | "record-threads"
                     | "naive-batches"
                     | "one-batches"
+                    | "matched-batches"
                     | "matched-out"
                     | "plan-only"
                     | "pilot-per-epoch"
@@ -564,12 +565,26 @@ pub fn run(args: &[String]) {
         cap => cap,
     };
     let caps = [limit("naive-batches"), limit("one-batches"), usize::MAX];
-    let common = caps[0].min(caps[1]);
+    // A single optimized replay can record the old walk's exact prefix
+    // without stopping or repeating the partial epoch.
+    let common = if a.b("matched-batches") {
+        assert!(
+            variant == "optimized"
+                && a.b("matched-out")
+                && !a.b("naive-batches")
+                && !a.b("one-batches")
+                && a.u("matched-batches", 0) > 0,
+            "--matched-batches requires optimized and --matched-out"
+        );
+        a.u("matched-batches", 0)
+    } else {
+        caps[0].min(caps[1])
+    };
     let mut completed = 0usize;
     let mut matched = if a.b("matched-out") {
         assert!(
-            matches!(variant.as_str(), "all" | "rebuild"),
-            "matched output requires a comparison"
+            matches!(variant.as_str(), "all" | "rebuild") || a.b("matched-batches"),
+            "matched output requires a comparison or --matched-batches"
         );
         let path = a.s("matched-out", "");
         assert_ne!(path, a.s("out", ""), "use separate output paths");
@@ -879,6 +894,10 @@ pub fn run(args: &[String]) {
         let (setup, raw) = synthetic(&cfg, a.f("load", 0.45), n);
         evaluate(0, setup, raw);
     }
+    assert!(
+        !a.b("matched-batches") || completed >= common,
+        "requested prefix exceeds replay"
+    );
     assert!(
         !failed,
         "at least one placement failed. See status in the CSV"

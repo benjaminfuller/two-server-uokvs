@@ -71,15 +71,29 @@ def rebuild(root):
     with (root / "rebuild-summary.csv").open() as f:
         rows = list(csv.DictReader(f))
     lines = []
-    for scope, title in (("matched", "Same updates"), ("measured", "All measured batches, unequal lengths")):
+    saved = root / "rebuild" / "baselines.json"
+    three = {"naive", "one-server", "optimized"}
+    if saved.is_file():
+        sections = [("matched", "Matched prefix", three),
+                    ("full", "Complete replay", {"one-server", "optimized"})]
+        lines += ["Only optimized placement ran here. Saved timings come from the original "
+                  "96-worker walk and the one-server backend with its own worker pool. "
+                  "The old replay did not record the read mode. Compare writes separately "
+                  "from replay reads and totals.", ""]
+    elif rows and "source" in rows[0]:
+        sections = [("full", "Optimized fixture", {"optimized"})]
+    else:
+        # Reports from the original three-way runner remain readable offline.
+        sections = [("matched", "Same updates", three)]
+        if any(r["scope"] == "measured" for r in rows):
+            sections.append(("measured", "All measured batches, unequal lengths", three))
+    for scope, title, expected in sections:
         group = [r for r in rows if r["scope"] == scope]
-        if not group and scope == "measured":
-            continue
-        if len(group) != 3 or {r["variant"] for r in group} != {"naive", "one-server", "optimized"}:
+        if len(group) != len(expected) or {r["variant"] for r in group} != expected:
             raise ValueError("incomplete rebuild summary")
-        lines += table(title, ["ValMap", "Batches", "Initial s", "Rebuilds", "Rebuild s",
-                               "Write ms/batch", "Write + rebuild ms/batch", "Read ms", "Total s"], [
-            [r["variant"], r["batches"], f"{float(r['initial_s']):.3f}", r["rebuilds"],
+        lines += table(title, ["ValMap", "Source", "Batches", "Initial s", "Rebuilds", "Rebuild s",
+                               "Write ms/batch", "Write + rebuild ms/batch", "Replay read ms", "Total s"], [
+            [r["variant"], r.get("source", "run"), r["batches"], f"{float(r['initial_s']):.3f}", r["rebuilds"],
              *(f"{float(r[k]):.3f}" for k in ("rebuild_s", "write_ms", "write_with_rebuild_ms",
                                                "read_ms", "total_s"))] for r in group])
         opt = next(r for r in group if r["variant"] == "optimized")
@@ -94,6 +108,12 @@ def rebuild(root):
               "Local timings exclude network delays, shared history processing, folding postings, "
               "common input derivation and verification of the rebuilt snapshot. "
               "Exchanges and traffic are protocol counts. DocMap is measured once across layouts.", ""]
+    if saved.is_file():
+        lines += table("Saved read-only trials on the initial 1% snapshot",
+                       ["ValMap", "Mode", "Workers", "Queries", "Mean ms"],
+                       [[r["variant"], r["mode"], r["threads"], r["queries"], f"{float(r['wall_ms']):.2f}"]
+                        for r in json.loads(saved.read_text())["reads"]])
+        lines += ["These separate trials do not enter the replay totals.", ""]
     return lines + reads(root / "rebuild" / "docmap-summary.csv")
 
 

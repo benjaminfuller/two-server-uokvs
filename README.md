@@ -2,25 +2,36 @@
 
 ## Four exchanges between rebuilds
 
-To compare the original naïve walk, optimized placement and one-server UOKVS
-on the cached 1% English Wikipedia history, run
+Run only the optimized four-round placement on the cached 1% English
+Wikipedia history. The report reuses the original naïve and one-server
+measurements.
 
 ```sh
 ./run.py rebuild --threads 96
 ```
 
 The runner checks the sample digest and never starts a download. Use
-`--trace PATH` to point to the same TSV elsewhere. For a short check,
-`./run.py rebuild --smoke --threads 8` forces one rebuild on 64 bundled
-articles. The fixture has a shorter epoch and does not use the sample's
-numerical overflow bound.
+`--trace PATH` to point to the same TSV elsewhere. For a short optimized
+check, `./run.py rebuild --smoke --threads 8` forces one rebuild on 64
+bundled articles. The fixture uses a shorter epoch and has no saved
+baseline comparison or numerical overflow guarantee.
 
-We start with the first 80% of edits. The remaining edits give 11,437
-complete batches. All three layouts receive the same updates and queries.
-Each batch includes a verified parallel ValMap lookup. Parallel DocMap trials
-share this replay. There is no wall-clock cutoff or pilot. To limit only
-the walk, add `--naive-batches 1000` or another cap. The report compares
-equal prefixes and gives the longer runs separately.
+We start with the first 80% of edits and run the remaining 11,437
+complete batches once. Each batch includes a verified parallel ValMap
+lookup. Parallel DocMap trials share this replay. The runner saves the
+counters after batch 10,514, partway through an epoch, and keeps going.
+The report compares all three layouts on those 10,514 batches with ten
+rebuilds, then optimized and one-server on 11,437 batches with eleven
+rebuilds. It checks epoch sizes, writes, replacements and live counts
+against the saved results. No pilot or time limit applies.
+
+`samples/enwiki-rebuild-baselines.json` contains the relevant columns
+from the original matched and complete replays, two read-only results
+and the SHA256 digests of the source files. The original output directories
+are unnecessary. The walk used 96 workers. One-server used its own worker
+pool of unrecorded size. The older replay did not record the read mode.
+The report shows the separate 100-query parallel read measurements on
+the initial snapshot independently of the replay totals.
 
 Every million appends the owner folds the posting lists. We rebuild each
 encrypted ValMap from the resulting chunks. For optimized placement we
@@ -32,9 +43,10 @@ version during the epoch. Each read requests eight positions and the
 56-row buffer in one round.
 
 See `results/enwiki-rebuild-*/report.md` and `rebuild-summary.csv`.
-`rebuild/{comparison,matched}.csv` gives the individual epochs. The
-amortized write time counts each of the 11 later setups exactly once.
-Total ValMap time also counts initialization and reads. For optimized
+`rebuild/{comparison,matched}.csv` contains only the new optimized
+measurements. `rebuild/baselines.json` holds a copy of the saved inputs
+for offline reporting. Amortized write time counts every rebuild after
+setup exactly once. Total ValMap time also counts initialization and reads. For optimized
 placement, each rebuild takes 2,706 sequential groups of four exchanges,
 giving 14.41 exchanges per ordinary batch including rebuilds. The initial
 setup and owner submissions are separate. The report counts traffic and

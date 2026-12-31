@@ -69,7 +69,7 @@ def generate(script, *options):
     subprocess.run([python, "-B", SAMPLES / script, *options], check=True)
 
 
-def build(out):
+def build(out, *, class_group=True):
     os.environ.setdefault("RUSTC_BOOTSTRAP", "1")
     os.environ.setdefault("RUSTFLAGS", "-C target-cpu=native")
     if platform.system() == "Darwin" and shutil.which("brew"):
@@ -89,8 +89,10 @@ def build(out):
                     subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, stdout=f, check=False)
         if shutil.which("lscpu"):
             subprocess.run(["lscpu"], stdout=f, check=False)
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "mkse2",
-                    "--features", "class-group"], check=True)
+    cmd = ["cargo", "build", "--locked", "--release", "-p", "mkse2"]
+    if class_group:
+        cmd += ["--features", "class-group"]
+    subprocess.run(cmd, check=True)
     return Path(os.getenv("CARGO_TARGET_DIR", "target")).resolve() / "release" / "mkse2"
 
 

@@ -297,3 +297,48 @@ fn preflight_and_epoch_pilot_use_the_same_rebuilds_as_full_replay() {
     }
     fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn optimized_only_captures_exact_prefix_and_finishes_the_epoch() {
+    let path = std::env::temp_dir().join(format!("mkse2-optimized-{}.csv", std::process::id()));
+    let args = [
+        "--variant",
+        "optimized",
+        "--mu",
+        "512",
+        "--load",
+        "0.1",
+        "--optimized-capacity",
+        "62",
+        "--record-threads",
+        "2",
+    ];
+    let mut replay = args.to_vec();
+    replay.extend([
+        "--batches",
+        "3",
+        "--matched-batches",
+        "2",
+        "--matched-out",
+        path.to_str().unwrap(),
+    ]);
+    let (all, _) = rows(&replay);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0][0], "optimized");
+    assert_eq!(all[0][7], "3");
+    assert_eq!(all[0][22], "12");
+    let prefix = fs::read_to_string(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let mut limited = args.to_vec();
+    limited.extend(["--batches", "2"]);
+    let (expected, _) = rows(&limited);
+    assert_eq!(prefix.lines().count(), 2);
+    let mut lines = prefix.lines();
+    let header = lines.next().unwrap();
+    let data = lines.next().unwrap();
+    for ((name, got), want) in header.split(',').zip(data.split(',')).zip(&expected[0]) {
+        if !name.ends_with("_s") {
+            assert_eq!(got, want, "{name}");
+        }
+    }
+}

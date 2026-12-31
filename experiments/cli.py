@@ -77,7 +77,7 @@ def parser():
     for name, description in (
         ("smoke", "check updates and parallel reads on 64 bundled articles"),
         ("paper", "compare layouts on 1% and replay full history with parallel reads"),
-        ("rebuild", "compare naive, optimized and one-server on 1% with rebuilds"),
+        ("rebuild", "run four-round placement on 1% and reuse saved baselines"),
         ("prepare", "resume history preparation and select the 1% sample"),
         ("valmap", "diagnose ValMap reads on a cached base"),
         ("docmap", "diagnose DocMap reads on a cached base"),
@@ -92,7 +92,6 @@ def parser():
             experiment_options(cmd, name)
         elif name == "rebuild":
             cmd.add_argument("--threads", type=positive, default=96)
-            cmd.add_argument("--naive-batches", type=positive, help="cap the walk and report the matched prefix")
             cmd.add_argument("--dry-run", action="store_true", help="print plan without reading inputs or building")
             sources = cmd.add_mutually_exclusive_group()
             sources.add_argument("--smoke", action="store_true", help="exercise one rebuild on 64 articles")
