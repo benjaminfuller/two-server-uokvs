@@ -410,6 +410,7 @@ pub fn run(args: &[String]) {
                     | "pir"
                     | "t"
                     | "optimized-capacity"
+                    | "optimized-progress"
                     | "one-s"
                     | "wave-rounds"
                     | "record-threads"
@@ -516,7 +517,7 @@ pub fn run(args: &[String]) {
                 && a.u("checks", 1) == 1 && cfg.schedule.rounds() == 14
         );
         let mut file = std::fs::File::create_new(path).expect("create new progress CSV");
-        writeln!(file,"epoch,mu,initial,batch,live,writes,kills,checked,write_rounds,setup_peak,buffer_peak,exhausted_peak,mark_peak,setup_s,write_s,read_s,elapsed_s,read_mode,record_threads,read_server_wall_s").unwrap();
+        writeln!(file,"epoch,mu,initial,batch,live,writes,kills,checked,write_rounds,setup_peak,buffer_peak,exhausted_peak,mark_peak,setup_s,write_s,read_s,elapsed_s,read_mode,record_threads,read_server_wall_s,owner_bytes,control_bytes,record_bytes,hint_delta_bytes,read_up_bytes,read_down_bytes").unwrap();
         file
     });
     let clock = Instant::now();
@@ -648,6 +649,12 @@ pub fn run(args: &[String]) {
     if let Some(file) = &mut matched {
         writeln!(file, "{header}").unwrap();
     }
+    let mut optimized_progress = a.0.get("optimized-progress").map(|path| {
+        assert!(variant == "optimized" && a.b("trace") && a.u("checks", 1) == 1);
+        let mut file = std::fs::File::create_new(path).expect("fresh optimized progress CSV");
+        writeln!(file, "{header}").unwrap();
+        file
+    });
     let mut failed = false;
     let mut verified = 0;
     let mut evaluate = |epoch: u32, base: Writes, changes: Vec<Writes>| {
@@ -685,80 +692,25 @@ pub fn run(args: &[String]) {
                 batches.len()
             );
             let start = Instant::now();
-            let mut checkpoint = None;
-            let mut progress = |done: usize, current: &Metrics| {
-                if let Some(file) = wave_progress.as_mut() {
-                    let m = current;
-                    assert!(done > 0 && m.checked == done && m.rounds == 14 * done);
-                    writeln!(
-                        file,
-                        "{epoch},{},{},{done},{},{},{},{},{},{},{},{},{},{},{},{},{},concurrent,{threads},{}",
-                        cfg.mu,
-                        setup.len(),
-                        batches[done - 1].live,
-                        m.writes,
-                        m.replacements,
-                        m.checked,
-                        m.rounds,
-                        m.setup_peak,
-                        m.buffer_peak,
-                        m.exhausted_peak,
-                        m.mark_peak,
-                        m.setup,
-                        m.write,
-                        m.read,
-                        clock.elapsed().as_secs_f64(),
-                        m.server_wall
-                    )
-                    .unwrap();
-                    file.flush().unwrap();
-                }
-                if done > 0 && done == common_len {
-                    checkpoint = Some(current.clone());
-                }
-                if done > 0 && done % 100 == 0 {
-                    eprintln!(
-                        "progress variant={name} batches={done}/{} elapsed={:.1}s",
-                        batches.len(),
-                        start.elapsed().as_secs_f64()
-                    );
-                }
-            };
-            let result = workers.as_ref().unwrap().install(|| match name {
-                "one-server" => drivers::one(&cfg, &setup, batches, &mut m, start, &mut progress),
-                "naive" => drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress),
-                "optimized" => optimized::run(
-                    &cfg,
-                    epoch,
-                    capacity,
-                    &setup,
-                    batches,
-                    &mut m,
-                    start,
-                    &mut progress,
-                ),
-                _ => drivers::waves(&cfg, &setup, batches, &mut m, start, &mut progress),
-            });
-            let status = result.err().unwrap_or("ok");
-            failed |= status != "ok";
-            if status == "ok" {
-                assert_eq!(
-                    m.checked,
-                    batches.iter().map(|b| b.queries.len()).sum::<usize>()
-                );
-            }
             let one = name == "one-server";
-            let row = |batches: &[Batch], m: &Metrics| {
-                let real: usize = batches
-                    .iter()
-                    .map(|b| b.values.iter().flatten().count())
-                    .sum();
-                let kills: usize = batches
-                    .iter()
-                    .flat_map(|b| &b.ops)
-                    .filter(|op| op.kill.is_some())
-                    .count();
+            let row = |batches: &[Batch], m: &Metrics, status: &str| {
                 let optimized = name == "optimized";
+                // Prefix snapshots must remain O(1) per completed batch.
+                let (real, kills) = if optimized {
+                    (m.writes, m.replacements)
+                } else {
+                    (
+                        batches
+                            .iter()
+                            .map(|b| b.values.iter().flatten().count())
+                            .sum(),
+                        batches
+                            .iter()
+                            .flat_map(|b| &b.ops)
+                            .filter(|op| op.kill.is_some())
+                            .count(),
+                    )
+                };
                 let mut fields = vec![
                     name.to_string(),
                     status.into(),
@@ -865,6 +817,79 @@ pub fn run(args: &[String]) {
                 }
                 fields.join(",")
             };
+            let mut checkpoint = None;
+            let mut progress = |done: usize, current: &Metrics| {
+                if let Some(file) = optimized_progress.as_mut() {
+                    assert!(done > 0 && current.checked == done && current.rounds == 4 * done);
+                    writeln!(file, "{}", row(&batches[..done], current, "ok")).unwrap();
+                    file.flush().unwrap();
+                }
+                if let Some(file) = wave_progress.as_mut() {
+                    let m = current;
+                    assert!(done > 0 && m.checked == done && m.rounds == 14 * done);
+                    writeln!(
+                        file,
+                        "{epoch},{},{},{done},{},{},{},{},{},{},{},{},{},{},{},{},{},concurrent,{threads},{},{},{},{},{},{},{}",
+                        cfg.mu,
+                        setup.len(),
+                        batches[done - 1].live,
+                        m.writes,
+                        m.replacements,
+                        m.checked,
+                        m.rounds,
+                        m.setup_peak,
+                        m.buffer_peak,
+                        m.exhausted_peak,
+                        m.mark_peak,
+                        m.setup,
+                        m.write,
+                        m.read,
+                        clock.elapsed().as_secs_f64(),
+                        m.server_wall,
+                        m.owner,
+                        m.control,
+                        m.record,
+                        m.hint,
+                        m.up,
+                        m.down
+                    )
+                    .unwrap();
+                    file.flush().unwrap();
+                }
+                if done > 0 && done == common_len {
+                    checkpoint = Some(current.clone());
+                }
+                if done > 0 && done % 100 == 0 {
+                    eprintln!(
+                        "progress variant={name} batches={done}/{} elapsed={:.1}s",
+                        batches.len(),
+                        start.elapsed().as_secs_f64()
+                    );
+                }
+            };
+            let result = workers.as_ref().unwrap().install(|| match name {
+                "one-server" => drivers::one(&cfg, &setup, batches, &mut m, start, &mut progress),
+                "naive" => drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress),
+                "optimized" => optimized::run(
+                    &cfg,
+                    epoch,
+                    capacity,
+                    &setup,
+                    batches,
+                    &mut m,
+                    start,
+                    &mut progress,
+                ),
+                _ => drivers::waves(&cfg, &setup, batches, &mut m, start, &mut progress),
+            });
+            let status = result.err().unwrap_or("ok");
+            failed |= status != "ok";
+            if status == "ok" {
+                assert_eq!(
+                    m.checked,
+                    batches.iter().map(|b| b.queries.len()).sum::<usize>()
+                );
+            }
             verified += m.checked;
             if let Some(file) = &mut matched {
                 if completed < common && status == "ok" {
@@ -873,11 +898,11 @@ pub fn run(args: &[String]) {
                     } else {
                         checkpoint.as_ref().expect("missing prefix metrics")
                     };
-                    writeln!(file, "{}", row(&batches[..common_len], snapshot)).unwrap();
+                    writeln!(file, "{}", row(&batches[..common_len], snapshot, status)).unwrap();
                     file.flush().unwrap();
                 }
             }
-            writeln!(out, "{}", row(batches, &m)).unwrap();
+            writeln!(out, "{}", row(batches, &m, status)).unwrap();
             out.flush().unwrap();
             eprintln!(
                 "evaluate epoch={epoch} variant={name} status={status} checked={} write_rounds={}",

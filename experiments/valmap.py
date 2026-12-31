@@ -5,6 +5,7 @@ from statistics import fmean, median
 import time
 
 from . import common as bench
+from .latency import DEFAULT
 from .common import MODES, write_summary
 
 TIMES = ("wall_ms", "cpu_ms", "server_a_ms", "server_b_ms", "server_wall_ms",
@@ -90,7 +91,7 @@ def run(binary, spec, trace, source, out, args):
     variants = ("one-server", "waves", "naive") if variant == "all" else (variant,)
     summary = [dict(dataset=spec.name, **r) for r in
                summarize(rows, variants, spec.mu, spec.live, threads, queries)]
-    write_summary(out, summary)
+    write_summary(out, summary, network=getattr(args, "network", DEFAULT))
     print(f"Verified {len(rows)} {spec.name} reads in {elapsed:.1f}s including setup and warmups")
     print("Mean milliseconds except p95. Server is elapsed time for the entire server phase.")
     print("layout     mode            wall       p95    server       key      open       CPU")

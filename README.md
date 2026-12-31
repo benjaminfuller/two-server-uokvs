@@ -1,6 +1,78 @@
 # Two-server UOKVS experiments
 
-## Four exchanges between rebuilds
+## Full English Wikipedia, optimized placement only
+
+Use the cached December 2026 history on the benchmark server.
+
+```sh
+./run.py rebuild --full --threads 96 --hours 24
+```
+
+The runner checks the file size and header. The default input is
+`~/two-server-uokvs/data-store/enwiki-2026-12-01.tsv`. To select an
+existing copy, pass `--trace PATH` or set `ENWIKI_TRACE`. No imports,
+pilots or baseline runs are started. Preview with `--dry-run`.
+
+The first 80% of edits form the base. Replay proceeds chronologically
+from the cutoff, with one verified parallel ValMap lookup per batch and
+parallel DocMap trials for 1, 10, 100 and 1,000 documents. Each batch
+represents 1,000 log appends. The owner supplies a fresh padded map every
+10 million appends. We reserve all 310,000 physical slots for those 10,000
+batches before choosing the snapshot size under the 45% load limit.
+
+| Run | Buckets | Padded snapshot entries | ValMap row array alone |
+| --- | ---: | ---: | ---: |
+| `--full --hours 24` (default for full) | 8,388,608 | 3,464,870 | 64 GiB |
+| `--full --until-end` | 16,777,216 | 4,194,300 | 128 GiB |
+
+The second command removes the deadline and provides additional space
+for later snapshots. The different table size changes the cost of a
+read. Both modes stop with an error if the public snapshot capacity is
+exceeded. The row array excludes the history, logical index, auxiliary
+state and DocMap replicas.
+
+The clock starts after compilation and includes loading the history,
+building the base, folding, rebuilding and checking reads. Follow
+`rebuild/comparison.log` in the printed result directory. Counters in
+`rebuild/verified.csv` are cumulative within each epoch. At a deadline
+we include only batches whose checked row was flushed, including the
+completed portion of the last epoch. A setup counts once its first
+batch is verified. A deadline before the first verified batch produces
+no timing report. Progress files cannot restore an encrypted table.
+The manifest distinguishes a timed prefix from a complete replay.
+
+## Estimated latency
+
+All Wikipedia timing reports include estimated latency alongside measured
+local times. The defaults are `--rtt-ms 1 --gbps 10`. For a different
+network, change these options on the benchmark or recalculate from
+saved files without rerunning the experiments.
+
+```sh
+./run.py report RESULTS_DIR --rtt-ms 20 --gbps 1
+```
+
+We add propagation time and aggregate bytes times eight divided by the
+link rate. This assumes one shared bottleneck, symmetric delays, and no
+overlap between computation and transfers. We charge one owner round
+trip per ordinary batch or rebuild, plus half a round trip for each
+simultaneous interserver exchange. Each ValMap lookup costs one round
+trip. DocMap uses one per pass. A write includes online owner, control,
+record and hint delta traffic. The amortized estimate adds every later
+rebuild and excludes initialization. For the two saved baselines we model
+publication of each encrypted table replica including its auxiliary rows,
+plus one-server client state. For optimized placement we count padded
+owner submissions and all sequential placement exchanges. No queueing,
+framing or offline dealer traffic is included.
+
+These estimates never delay execution or determine the 24-hour cutoff.
+An asterisk marks a propagation-only estimate on an older result missing
+byte counts. The saved model is in `network.json`. Read summaries include
+`estimated_latency_ms`. The optimized summary separates
+`estimated_write_ms`, `estimated_write_with_rebuild_ms` and
+`estimated_read_ms`.
+
+## Four exchanges between rebuilds on the 1% sample
 
 Run only the optimized four-round placement on the cached 1% English
 Wikipedia history. The report reuses the original naïve and one-server

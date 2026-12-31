@@ -3,6 +3,7 @@ import csv
 import math
 from statistics import fmean
 
+from .latency import DEFAULT
 from .common import write_summary
 
 
@@ -43,4 +44,4 @@ def verify(out, dataset, args, batches):
         result.append(dict(dataset=dataset, docs=size, mode="concurrent", threads=args.threads,
                            queries=len(group), exact_matches=sum(int(r["matches"]) == size for r in group),
                            **means))
-    write_summary(out, result, "docmap-summary.csv")
+    write_summary(out, result, "docmap-summary.csv", network=getattr(args, "network", DEFAULT))

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from .latency import Network
 from . import bounds, common, datasets, docmap, rebuild, replay, report, subset, sweep, valmap
 
 READS = {"valmap": valmap, "docmap": docmap}
@@ -77,7 +78,7 @@ def parser():
     for name, description in (
         ("smoke", "check updates and parallel reads on 64 bundled articles"),
         ("paper", "compare layouts on 1% and replay full history with parallel reads"),
-        ("rebuild", "run four-round placement on 1% and reuse saved baselines"),
+        ("rebuild", "run four-round placement on 1% or full English Wikipedia"),
         ("prepare", "resume history preparation and select the 1% sample"),
         ("valmap", "diagnose ValMap reads on a cached base"),
         ("docmap", "diagnose DocMap reads on a cached base"),
@@ -88,6 +89,9 @@ def parser():
         ("suite", "run supporting simulations and microbenchmarks"),
     ):
         cmd = sub.add_parser(name, help=description.replace("%", "%%"), description=description)
+        if name in ("paper", "smoke", "report", "rebuild", "sweep", "subset", *READS):
+            cmd.add_argument("--rtt-ms", type=float, help="network round trip in ms (default 1)")
+            cmd.add_argument("--gbps", type=float, help="aggregate link rate in Gbit/s (default 10)")
         if name in ("paper", "smoke", *READS):
             experiment_options(cmd, name)
         elif name == "rebuild":
@@ -95,7 +99,11 @@ def parser():
             cmd.add_argument("--dry-run", action="store_true", help="print plan without reading inputs or building")
             sources = cmd.add_mutually_exclusive_group()
             sources.add_argument("--smoke", action="store_true", help="exercise one rebuild on 64 articles")
-            sources.add_argument("--trace", type=Path, help="path to the cached 1%% TSV")
+            sources.add_argument("--full", action="store_true", help="use the cached full English Wikipedia history")
+            cmd.add_argument("--trace", type=Path, help="override the selected cached TSV path")
+            limit = cmd.add_mutually_exclusive_group()
+            limit.add_argument("--hours", type=hours, help="full replay deadline in hours (default 24)")
+            limit.add_argument("--until-end", action="store_true", help="full replay without a deadline, larger table")
             cmd.set_defaults(launch=rebuild.launch)
         elif name == "prepare":
             cmd.add_argument("--check", action="store_true", help="check range reuse without importing")
@@ -217,10 +225,10 @@ def experiment(args, argv):
             rows = []
             for spec, trace, metadata in jobs:
                 rows.extend(READS[stage].run(binary, spec, trace, metadata, target / spec.name, args))
-            common.write_summary(target, rows)
+            common.write_summary(target, rows, network=args.network)
         manifest["completed"].append(stage)
         common.save(out / "manifest.json", manifest)
-        report.publish(out)
+        report.publish(out, args.network)
     print("Report", out / "report.md")
 
 
@@ -228,9 +236,16 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     p = parser()
     args = p.parse_args(argv)
+    args.network = None
+    if hasattr(args, "rtt_ms") and (args.command != "report" or args.rtt_ms is not None or args.gbps is not None):
+        try:
+            args.network = Network(1 if args.rtt_ms is None else args.rtt_ms,
+                                   10 if args.gbps is None else args.gbps)
+        except ValueError as exc:
+            p.error(str(exc))
     if args.command == "report":
         try:
-            print(report.render(args.directories))
+            print(report.render(args.directories, args.network))
         except (OSError, ValueError, KeyError) as exc:
             p.error(str(exc))
         return

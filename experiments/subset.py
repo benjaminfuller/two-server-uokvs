@@ -63,7 +63,7 @@ def benchmark(args):
     if args.mode == "estimate":
         return
     run(binary, trace, spec, args.threads, out, limits=limits)
-    publish(out)
+    publish(out, args.network)
     print(f"Completed in {(time.monotonic()-start)/3600:.2f} h. Compare the first "
           f"{limits['naive']} batches in {out / 'matched.csv'}", flush=True)
 

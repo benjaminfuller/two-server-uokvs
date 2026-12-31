@@ -137,5 +137,5 @@ def launch(args, parser):
     limits = limits or dict.fromkeys(VARIANTS, totals(sizes[choice]))
     print(f"Running {choice} articles with {args.threads} workers, batches = {limits}", flush=True)
     run(binary, traces[int(choice)], sizes[choice], args.threads, out, limits=limits)
-    publish(out)
+    publish(out, args.network)
     print(f"Total elapsed {(time.monotonic()-start)/3600:.2f} h. Output in {out}")

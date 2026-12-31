@@ -3,7 +3,7 @@ import csv
 import subprocess
 import time
 
-from . import calibration, live_reads
+from . import calibration, latency, live_reads
 from . import common as bench
 from .bounds import placement_bound
 from .common import save
@@ -68,6 +68,8 @@ def summarize(rows):
         raise ValueError("No verified wave batches")
     totals = {key: sum(e[key] for e in epochs) for key in
               ("batches", "slots", "writes", "replacements", "setup_s", "write_s", "read_s")}
+    if "owner_bytes" in rows[0]:
+        totals.update(latency.online(rows))
     return dict(totals, appends_in_completed_batches=APPENDS*totals["batches"], epochs=epochs)
 
 

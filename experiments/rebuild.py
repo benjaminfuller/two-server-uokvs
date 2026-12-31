@@ -2,8 +2,11 @@
 import csv
 import json
 import math
+import subprocess
+import time
+from dataclasses import replace
 
-from . import bounds, common, datasets, live_reads, report
+from . import bounds, common, datasets, latency, live_reads, report
 
 BASELINES = common.SAMPLES / "enwiki-rebuild-baselines.json"
 PREFIX = {"sample": 10514, "smoke": 3}
@@ -12,8 +15,20 @@ PREFIX = {"sample": 10514, "smoke": 3}
 SCHEDULE = {"sample": (11437, 1000, 1000, 83886), "smoke": (4, 100, 2, 2604)}
 
 
+def schedule(spec):
+    if spec.name != "full":
+        return SCHEDULE[spec.name]
+    # The timed run keeps the published full-base table size. Reserve a
+    # whole epoch of physical slots before choosing the public padding.
+    interval = spec.period // 1000
+    capacity = (spec.mu * 45 // 100 // 31 - interval) * 31
+    if spec.mu == 1 << 24:
+        capacity = 4_194_300
+    return None, 1000, interval, capacity
+
+
 def command(binary, trace, spec, out, args):
-    n, b, interval, capacity = SCHEDULE[spec.name]
+    n, b, interval, capacity = schedule(spec)
     cmd = [str(binary), "evaluate", "--variant", "optimized", "--seed", "1",
            "--trace", str(trace), "--build-frac", "0.8", "--max-events", "0",
            "--batches", str(n if args.smoke else 0), "--b", str(b), "--theta", str(b // 100),
@@ -21,9 +36,11 @@ def command(binary, trace, spec, out, args):
            "--mu", str(spec.mu), "--optimized-capacity", str(capacity),
            "--bytes", "8157", "--pir", "frodo", "--checks", "1",
            "--record-threads", str(args.threads),
-           "--matched-batches", str(PREFIX[spec.name]),
-           "--out", str(out / "comparison.csv"), "--matched-out", str(out / "matched.csv"),
-           *live_reads.options(out, args)]
+           "--out", str(out / "comparison.csv"), *live_reads.options(out, args)]
+    if spec.name != "full":
+        cmd.extend(["--matched-batches", str(PREFIX[spec.name]), "--matched-out", str(out / "matched.csv")])
+    if spec.name in ("smoke", "full"):
+        cmd.extend(["--optimized-progress", str(out / "verified.csv")])
     return cmd
 
 
@@ -46,7 +63,9 @@ def check_optimized(r, mu, capacity, n):
 
 def summarize(rows, spec, threads, scope, variants):
     """Compare identical epochs and charge a setup once per observed boundary."""
-    total, _, interval, capacity = SCHEDULE[spec.name]
+    total, _, interval, capacity = schedule(spec)
+    if spec.name == "full":
+        total = sum(int(r["batches"]) for r in rows)
     length = PREFIX[spec.name] if scope == "matched" else total
     if {r["variant"] for r in rows} != set(variants):
         raise ValueError(f"unexpected layouts in {scope} replay")
@@ -90,7 +109,7 @@ def summarize(rows, spec, threads, scope, variants):
         read = sum(float(r["read_s"]) for r in group)
         opt = variant == "optimized"
         result.append(dict(scope=scope, variant=variant, source="new" if opt else "saved",
-                           batches=length, writes=count("writes"), kills=count("kills"),
+                           batches=length, writes=count("writes"), kills=count("kills"), **latency.traffic(group),
                            initial_s=initial, rebuilds=len(group)-1, rebuild_s=rebuild,
                            write_s=write, read_s=read, write_ms=1000*write/length,
                            write_with_rebuild_ms=1000*(write+rebuild)/length,
@@ -106,7 +125,7 @@ def summarize(rows, spec, threads, scope, variants):
 
 def baselines(spec):
     """Fail before building if the bundled measurements do not match the pinned replay."""
-    if spec.name == "smoke":
+    if spec.name != "sample":
         return {"matched": [], "full": []}
     saved = json.loads(BASELINES.read_text())
     total, b, _, _ = SCHEDULE[spec.name]
@@ -136,49 +155,134 @@ def compare(rows, saved, spec, threads, scope):
     return summarize(rows + saved[scope], spec, threads, scope, variants)
 
 
+
+def verified_epochs(path, timed_out, interval):
+    """Keep the last fully checked cumulative row of each consecutive epoch."""
+    def lines(f):
+        for line in f:
+            if not line.endswith("\n"):
+                if timed_out:
+                    return
+                raise ValueError("truncated progress row")
+            yield line
+
+    last = []
+    with path.open() as f:
+        for r in csv.DictReader(lines(f)):
+            epoch, n = int(r["epoch"]), int(r["batches"])
+            new = epoch == len(last)
+            if (epoch < 0 or epoch not in (len(last)-1, len(last))
+                    or (new and last and int(last[-1]["batches"]) != interval)
+                    or n != (1 if new else int(last[-1]["batches"])+1) or n > interval
+                    or r["variant"] != "optimized" or r["status"] != "ok"
+                    or int(r["checked"]) != n or int(r["read_rounds"]) != n
+                    or int(r["write_rounds"]) != 4*n or r["read_mode"] != "concurrent"):
+                raise ValueError("nonconsecutive or unchecked optimized replay")
+            if new:
+                last.append(r)
+            else:
+                if any(float(r[k]) < float(last[-1][k]) for k in ("write_s", "read_s", "writes", "kills")):
+                    raise ValueError("decreasing optimized counters")
+                last[-1] = r
+    if not last:
+        raise ValueError("no completed batches within the budget, see rebuild/comparison.log")
+    return last
+
+
+def continuous(cmd, raw, seconds, interval):
+    progress = raw / "verified.csv"
+    print(f"Follow {progress} and {raw / 'comparison.log'}", flush=True)
+    start = time.monotonic()
+    timed_out = False
+    with (raw / "comparison.log").open("x") as log:
+        print(json.dumps(cmd), file=log, flush=True)
+        try:
+            subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except subprocess.CalledProcessError as e:
+            raise ValueError(f"optimized replay failed ({e.returncode}), see {log.name}") from e
+    elapsed = time.monotonic() - start
+    rows = verified_epochs(progress, timed_out, interval)
+    with (raw / "comparison.csv").open() as f:
+        complete = list(csv.DictReader(line for line in f if line.endswith("\n")))
+    if complete != rows[:len(complete)] or (not timed_out and rows != complete):
+        raise ValueError("progress and completed epochs disagree")
+    return elapsed, rows, "timed-prefix" if timed_out else "complete-history"
+
+
 def launch(args, parser):
-    name = "smoke" if args.smoke else "sample"
+    if not args.full and (args.hours is not None or args.until_end):
+        parser.error("--hours and --until-end require --full")
+    name = "full" if args.full else ("smoke" if args.smoke else "sample")
     spec = datasets.DATASETS[name]
+    seconds = None
+    if args.full:
+        if args.until_end:
+            spec = replace(spec, mu=1 << 24)
+        else:
+            seconds = (args.hours or 24)*3600
     trace = args.trace.expanduser().resolve() if args.trace else datasets.paths()[name]
-    n, b, interval, capacity = SCHEDULE[name]
-    cap = PREFIX[name]
+    n, b, interval, capacity = schedule(spec)
     args.sizes = [1, 10] if args.smoke else [1, 10, 100, 1000]
     args.docmap_queries, args.buckets = (2 if args.smoke else 5), 4096
-    print(f"{name} {trace}\n{args.threads} workers, 80/20 history, {n:,} optimized batches only, "
-          "checked parallel ValMap and DocMap reads")
-    if not args.smoke:
-        print(f"Reuse saved naive and one-server results for {cap:,} batches, "
+    print(args.network.note())
+    print(f"{name} {trace}\n{args.threads} workers, 80/20 history, checked parallel ValMap and DocMap reads")
+    if args.full:
+        duration = "through the end" if seconds is None else f"for up to {seconds/3600:g} hours"
+        print(f"Full English Wikipedia, optimized only, consecutive batches {duration}")
+    else:
+        print(f"{n:,} optimized batches only, {(n-1)//interval} rebuilds")
+    if name == "sample":
+        print(f"Reuse saved naive and one-server results for {PREFIX[name]:,} batches, "
               f"and one-server for all {n:,} batches")
     print(f"{capacity:,} padded optimized entries, {spec.mu:,} buckets, "
-          f"{(n-1)//interval} rebuilds every {b*interval:,} appends, four exchanges per ordinary batch")
+          f"rebuild every {b*interval:,} appends, four exchanges per ordinary batch")
     if args.dry_run:
         return
     saved = baselines(spec)
     metadata = datasets.check_trace(spec, trace)
-    out = common.output("enwiki-rebuild")
+    out = common.output("enwiki-optimized-full" if args.full else "enwiki-rebuild")
     raw = out / "rebuild"
     raw.mkdir()
     if not args.smoke:
         bound = bounds.placement_bound(spec.mu)
-        if not (bound["meets_target"] and capacity+31*interval <= bound["max_live"]
-                and interval <= bound["max_batches"]):
+        if not (bound["meets_target"] and spec.live <= capacity and capacity % 31 == 0
+                and capacity+31*interval <= bound["max_live"] and interval <= bound["max_batches"]):
             raise ValueError("schedule outside placement bound")
         common.save(out / "bounds.json", bound)
+    if name == "sample":
         common.save(raw / "baselines.json", saved)
     manifest = dict(stages=["rebuild"], completed=[], threads=args.threads, dataset=name,
-                    trace=str(trace), input=metadata, matched_batches=cap,
-                    variant="optimized", baseline_sources=saved.get("source_sha256", {}))
+                    trace=str(trace), input=metadata, matched_batches=PREFIX.get(name),
+                    variant="optimized", baseline_sources=saved.get("source_sha256", {}),
+                    mu=spec.mu, capacity=capacity, period=b*interval, budget_s=seconds)
     common.save(out / "manifest.json", manifest)
     cmd = command(common.build(out, class_group=False), trace, spec, raw, args)
     common.save(raw / "command.json", cmd)
-    elapsed, rows = common.execute(cmd, raw, "comparison")
+    if args.full:
+        elapsed, rows, status = continuous(cmd, raw, seconds, interval)
+        n = sum(int(r["batches"]) for r in rows)
+        manifest.update(status=status, batches=n, appends_in_completed_batches=b*n)
+    else:
+        elapsed, rows = common.execute(cmd, raw, "comparison")
     measured = compare(rows, saved, spec, args.threads, "full")
-    with (raw / "matched.csv").open() as f:
-        matched = compare(list(csv.DictReader(f)), saved, spec, args.threads, "matched")
+    if args.full:
+        common.write_summary(raw, rows, "verified-epochs.csv")
+    else:
+        with (raw / "matched.csv").open() as f:
+            matched = compare(list(csv.DictReader(f)), saved, spec, args.threads, "matched")
+        if args.smoke:
+            if verified_epochs(raw / "verified.csv", False, interval) != rows:
+                raise ValueError("fixture counters disagree")
+        else:
+            measured = matched + measured
     live_reads.verify(raw, name, args, n)
-    common.write_summary(out, (measured if args.smoke else matched + measured), "rebuild-summary.csv")
+    for r in measured:
+        r.update(args.network.estimates(r))
+    common.write_summary(out, measured, "rebuild-summary.csv")
     manifest.update(completed=["rebuild"], elapsed_s=elapsed)
     common.save(out / "manifest.json", manifest)
-    report.publish(out)
+    report.publish(out, args.network)
     print((out / "report.md").read_text())
     print("Report", out / "report.md")

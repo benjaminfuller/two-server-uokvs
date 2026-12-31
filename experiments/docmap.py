@@ -6,6 +6,7 @@ from statistics import fmean, median
 import time
 
 from . import common as bench
+from .latency import DEFAULT
 from .common import MODES, write_summary
 
 BASE_DOCS = {"sample": 63845, "full": 6461802, "smoke": 62}
@@ -95,7 +96,7 @@ def run(binary, spec, trace, metadata, out, args):
     (out / "run.json").write_text(json.dumps(dict(dataset=dataset, command=cmd, **metadata), indent=2) + "\n")
     elapsed, rows = bench.execute(cmd, out, "queries")
     report = summarize(dataset, rows, sizes, args.docmap_queries, args.threads, args.buckets, frodo)
-    write_summary(out, report)
+    write_summary(out, report, network=getattr(args, "network", DEFAULT))
     print(f"{dataset} verified {len(rows)} reads in {elapsed:.1f}s including setup")
     print(" docs  mode           rows   passes   wall ms  server ms    up MB  down MB")
     for r in report:

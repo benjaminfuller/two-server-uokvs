@@ -30,7 +30,9 @@ def save(path, data):
     temp.replace(path)
 
 
-def write_summary(out, rows, filename="summary.csv"):
+def write_summary(out, rows, filename="summary.csv", *, network=None):
+    if network is not None and rows and "wall_ms" in rows[0]:
+        rows = [dict(r, estimated_latency_ms=network.read(r)) for r in rows]
     temp = out / (filename + ".tmp")
     with temp.open("x", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0].keys())
