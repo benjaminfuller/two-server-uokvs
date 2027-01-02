@@ -91,7 +91,16 @@ def rebuild(root, net=DEFAULT, run=None):
     saved = root / "rebuild" / "baselines.json"
     three = {"naive", "one-server", "optimized"}
     baseline = {}
-    if saved.is_file():
+    policies = run and run.get("variant") == "policies"
+    if policies:
+        layouts = {"one-server", "one-keep", "optimized"}
+        sections = [("matched", "Matched prefix", layouts), ("full", "Complete replay", layouts)]
+        lines += [f"All rows are fresh measurements with the same {run['threads']}-worker pool. "
+                  "one-server frees retired entries, one-keep retains them and inserts fillers, "
+                  "and optimized is Roost. All use the same padded snapshot size, write slots "
+                  "and selected live keys. This is a single-owner ValMap replay. "
+                  "The one-server rebuild estimate includes one table, stash and hint.", ""]
+    elif saved.is_file():
         baseline = json.loads(saved.read_text())
         if "up_bytes" not in baseline["reads"][0]:
             # The first optimized run saved the timings without byte counters.
@@ -144,6 +153,9 @@ def rebuild(root, net=DEFAULT, run=None):
         lines += table(title, ["ValMap", "Source", "Batches", "Initial s", "Rebuilds", "Rebuild s",
                                "Write ms/batch", "Write + rebuild ms/batch", "Replay read ms", "Total s",
                                "Est. write ms", "Est. write + rebuild ms", "Est. read ms"], values)
+        if policies:
+            keep = next(r for r in group if r["variant"] == "one-keep")
+            lines += [f"Single-server keep used at most {keep['buffer_peak']}/16 stash slots.", ""]
         opt = next(r for r in group if r["variant"] == "optimized")
         lines += [f"Optimized placement took four exchanges per ordinary batch and "
                   f"{int(opt['rebuild_rounds']):,} additional exchanges for rebuilds, "

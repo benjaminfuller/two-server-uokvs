@@ -97,6 +97,8 @@ def parser():
         elif name == "rebuild":
             cmd.add_argument("--threads", type=positive, default=96)
             cmd.add_argument("--dry-run", action="store_true", help="print plan without reading inputs or building")
+            cmd.add_argument("--compare-policies", action="store_true",
+                             help="measure Roost and single-server keep and reuse on identical batches")
             sources = cmd.add_mutually_exclusive_group()
             sources.add_argument("--smoke", action="store_true", help="exercise one rebuild on 64 articles")
             sources.add_argument("--full", action="store_true", help="use the cached full English Wikipedia history")

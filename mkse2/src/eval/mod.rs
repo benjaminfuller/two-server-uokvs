@@ -110,7 +110,12 @@ fn trace_args(cfg: &Config, a: &Args, n: usize) -> Args {
     ] {
         d.0.insert(k.into(), v.to_string());
     }
-    if a.b("bounded-waves") || matches!(a.s("variant", "all").as_str(), "optimized" | "rebuild") {
+    if a.b("bounded-waves")
+        || matches!(
+            a.s("variant", "all").as_str(),
+            "optimized" | "rebuild" | "policies"
+        )
+    {
         // Separate DocMap repacks from ValMap rebuilds. Pending postings
         // cannot outnumber log appends between scheduled rebuilds.
         let period = a.u("val-every", 1_000_000);
@@ -481,9 +486,16 @@ pub fn run(args: &[String]) {
     let variant = a.s("variant", "all");
     assert!(matches!(
         variant.as_str(),
-        "all" | "one-server" | "naive" | "waves" | "optimized" | "rebuild"
+        "all" | "one-server" | "naive" | "waves" | "optimized" | "rebuild" | "policies"
     ));
-    let deferred = matches!(variant.as_str(), "optimized" | "rebuild");
+    let deferred = matches!(variant.as_str(), "optimized" | "rebuild" | "policies");
+    let policies = variant == "policies";
+    if policies {
+        assert!(
+            !a.b("naive-batches") && !a.b("one-batches"),
+            "policies require equal lengths"
+        );
+    }
     let third = if deferred { "optimized" } else { "waves" };
     if deferred {
         assert!(
@@ -570,12 +582,12 @@ pub fn run(args: &[String]) {
     // without stopping or repeating the partial epoch.
     let common = if a.b("matched-batches") {
         assert!(
-            variant == "optimized"
+            (variant == "optimized" || policies)
                 && a.b("matched-out")
                 && !a.b("naive-batches")
                 && !a.b("one-batches")
                 && a.u("matched-batches", 0) > 0,
-            "--matched-batches requires optimized and --matched-out"
+            "--matched-batches requires optimized or policies and --matched-out"
         );
         a.u("matched-batches", 0)
     } else {
@@ -677,9 +689,15 @@ pub fn run(args: &[String]) {
                 "epoch {epoch} violates the padded capacity or 45% load cap"
             );
         }
-        for (name, limit) in ["naive", "one-server", third].into_iter().zip(caps) {
+        // All three drivers receive the very same snapshot, slots and selected reads.
+        let mut names = ["naive", "one-server", third];
+        if policies {
+            names = ["one-server", "one-keep", "optimized"];
+            names.rotate_left(epoch as usize % 3);
+        }
+        for (name, limit) in names.into_iter().zip(caps) {
             if completed >= limit
-                || (!matches!(variant.as_str(), "all" | "rebuild") && variant != name)
+                || (!matches!(variant.as_str(), "all" | "rebuild" | "policies") && variant != name)
             {
                 continue;
             }
@@ -692,7 +710,7 @@ pub fn run(args: &[String]) {
                 batches.len()
             );
             let start = Instant::now();
-            let one = name == "one-server";
+            let one = matches!(name, "one-server" | "one-keep");
             let row = |batches: &[Batch], m: &Metrics, status: &str| {
                 let optimized = name == "optimized";
                 // Prefix snapshots must remain O(1) per completed batch.
@@ -807,7 +825,7 @@ pub fn run(args: &[String]) {
                             m.setup_owner,
                         ]
                         .map(|v| {
-                            if optimized {
+                            if optimized || name == "one-keep" {
                                 v.to_string()
                             } else {
                                 String::new()
@@ -868,7 +886,14 @@ pub fn run(args: &[String]) {
                 }
             };
             let result = workers.as_ref().unwrap().install(|| match name {
-                "one-server" => drivers::one(&cfg, &setup, batches, &mut m, start, &mut progress),
+                "one-server" | "one-keep" => {
+                    let policy = match (policies, name) {
+                        (false, _) => drivers::OnePolicy::Original,
+                        (_, "one-keep") => drivers::OnePolicy::Keep(capacity),
+                        _ => drivers::OnePolicy::Reuse(capacity),
+                    };
+                    drivers::one(&cfg, policy, &setup, batches, &mut m, start, &mut progress)
+                }
                 "naive" => drivers::naive(&cfg, &setup, batches, &mut m, start, &mut progress),
                 "optimized" => optimized::run(
                     &cfg,

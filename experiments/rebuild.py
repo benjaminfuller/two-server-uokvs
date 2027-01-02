@@ -9,6 +9,7 @@ from dataclasses import replace
 from . import bounds, common, datasets, latency, live_reads, report
 
 BASELINES = common.SAMPLES / "enwiki-rebuild-baselines.json"
+POLICIES = ("one-server", "one-keep", "optimized")
 PREFIX = {"sample": 10514, "smoke": 3}
 # Pinned histories. The fixture shortens the public period to force a rebuild.
 # (ordinary batches, appends per batch, batches per epoch, padded snapshot size)
@@ -29,7 +30,8 @@ def schedule(spec):
 
 def command(binary, trace, spec, out, args):
     n, b, interval, capacity = schedule(spec)
-    cmd = [str(binary), "evaluate", "--variant", "optimized", "--seed", "1",
+    variant = "policies" if getattr(args, "compare_policies", False) else "optimized"
+    cmd = [str(binary), "evaluate", "--variant", variant, "--seed", "1",
            "--trace", str(trace), "--build-frac", "0.8", "--max-events", "0",
            "--batches", str(n if args.smoke else 0), "--b", str(b), "--theta", str(b // 100),
            "--val-every", str(b * interval), "--doc-spare", spec.spare,
@@ -39,7 +41,7 @@ def command(binary, trace, spec, out, args):
            "--out", str(out / "comparison.csv"), *live_reads.options(out, args)]
     if spec.name != "full":
         cmd.extend(["--matched-batches", str(PREFIX[spec.name]), "--matched-out", str(out / "matched.csv")])
-    if spec.name in ("smoke", "full"):
+    if spec.name in ("smoke", "full") and variant == "optimized":
         cmd.extend(["--optimized-progress", str(out / "verified.csv")])
     return cmd
 
@@ -61,7 +63,7 @@ def check_optimized(r, mu, capacity, n):
         raise ValueError(f"invalid four-wave placement or costs in epoch {r['epoch']}")
 
 
-def summarize(rows, spec, threads, scope, variants):
+def summarize(rows, spec, threads, scope, variants, *, policies=False):
     """Compare identical epochs and charge a setup once per observed boundary."""
     total, _, interval, capacity = schedule(spec)
     if spec.name == "full":
@@ -82,7 +84,8 @@ def summarize(rows, spec, threads, scope, variants):
             # The original one-server backend used its own unrecorded pool.
             kem, pir, workers, candidates, width = {
                 "naive": ("class-group", "dpf", "96", 8, 11456),
-                "one-server": ("none", "frodo", "", 4, 8192),
+                "one-server": ("none", "frodo", str(threads) if policies else "", 4, 8192),
+                "one-keep": ("none", "frodo", str(threads), 4, 8192),
                 "optimized": ("aes-256-gcm", "dpf", str(threads), 8, 8192),
             }[variant]
             if (workloads.setdefault((i, n), work) != work or r["status"] != "ok"
@@ -99,6 +102,18 @@ def summarize(rows, spec, threads, scope, variants):
                 raise ValueError(f"invalid {variant} replay in epoch {i}")
             if variant == "optimized":
                 check_optimized(r, spec.mu, capacity, n)
+            elif policies:
+                if (int(r["aux_rows"]) != 16 or int(r["write_rounds"]) != 0
+                        or r["read_mode"] != "frodo" or int(r["probes"]) != 21*31*n
+                        or int(r["owner_bytes"]) != 37*8192*31*n
+                        or int(r["read_up_bytes"]) != 16*spec.mu*n
+                        or int(r["read_down_bytes"]) != 247584*n
+                        or int(r["hint_delta_bytes"]) <= 0):
+                    raise ValueError(f"unexpected single-server costs for {variant} epoch {i}")
+                if variant == "one-keep" and (
+                        int(r["physical_initial"]) != capacity or int(r["physical_final"]) != capacity+31*n
+                        or not 0 <= int(r["setup_peak"]) <= int(r["buffer_peak"]) <= 16):
+                    raise ValueError(f"invalid retained occupancy for {variant} epoch {i}")
         def count(key, start=0):
             return sum(int(r[key]) for r in group[start:])
         if spec.name == "sample" and length == total and (count("writes"), count("kills")) != (282247, 268485):
@@ -108,7 +123,7 @@ def summarize(rows, spec, threads, scope, variants):
         write = sum(float(r["write_s"]) for r in group)
         read = sum(float(r["read_s"]) for r in group)
         opt = variant == "optimized"
-        result.append(dict(scope=scope, variant=variant, source="new" if opt else "saved",
+        result.append(dict(scope=scope, variant=variant, source="new" if opt or policies else "saved",
                            batches=length, writes=count("writes"), kills=count("kills"), **latency.traffic(group),
                            initial_s=initial, rebuilds=len(group)-1, rebuild_s=rebuild,
                            write_s=write, read_s=read, write_ms=1000*write/length,
@@ -119,7 +134,7 @@ def summarize(rows, spec, threads, scope, variants):
                            amortized_rounds=(count("write_rounds")+count("setup_rounds", 1))/length if opt else "",
                            rebuild_owner_bytes=count("setup_owner_bytes", 1) if opt else "",
                            rebuild_control_bytes=count("setup_control_bytes", 1) if opt else "",
-                           buffer_peak=max(max(int(r["setup_peak"]), int(r["buffer_peak"])) for r in group) if opt else ""))
+                           buffer_peak=max(max(int(r["setup_peak"]), int(r["buffer_peak"])) for r in group) if opt or variant == "one-keep" else ""))
     return result
 
 
@@ -212,6 +227,9 @@ def continuous(cmd, raw, seconds, interval):
 
 
 def launch(args, parser):
+    policies = getattr(args, "compare_policies", False)
+    if policies and args.full:
+        parser.error("--compare-policies is for the 1% sample or --smoke")
     if not args.full and (args.hours is not None or args.until_end):
         parser.error("--hours and --until-end require --full")
     name = "full" if args.full else ("smoke" if args.smoke else "sample")
@@ -231,16 +249,19 @@ def launch(args, parser):
     if args.full:
         duration = "through the end" if seconds is None else f"for up to {seconds/3600:g} hours"
         print(f"Full English Wikipedia, optimized only, consecutive batches {duration}")
+    elif policies:
+        print(f"{n:,} batches each for Roost, one-server keep and reuse, {(n-1)//interval} rebuilds. "
+              "New timings for all three policies, no saved baselines.")
     else:
         print(f"{n:,} optimized batches only, {(n-1)//interval} rebuilds")
-    if name == "sample":
+    if name == "sample" and not policies:
         print(f"Reuse saved naive and one-server results for {PREFIX[name]:,} batches, "
               f"and one-server for all {n:,} batches")
-    print(f"{capacity:,} padded optimized entries, {spec.mu:,} buckets, "
-          f"rebuild every {b*interval:,} appends, four exchanges per ordinary batch")
+    print(f"{capacity:,} padded snapshot entries, {spec.mu:,} buckets, "
+          f"rebuild every {b*interval:,} appends, four exchanges per ordinary batch for Roost")
     if args.dry_run:
         return
-    saved = baselines(spec)
+    saved = {} if policies else baselines(spec)
     metadata = datasets.check_trace(spec, trace)
     out = common.output("enwiki-optimized-full" if args.full else "enwiki-rebuild")
     raw = out / "rebuild"
@@ -255,7 +276,7 @@ def launch(args, parser):
         common.save(raw / "baselines.json", saved)
     manifest = dict(stages=["rebuild"], completed=[], threads=args.threads, dataset=name,
                     trace=str(trace), input=metadata, matched_batches=PREFIX.get(name),
-                    variant="optimized", baseline_sources=saved.get("source_sha256", {}),
+                    variant="policies" if policies else "optimized", baseline_sources=saved.get("source_sha256", {}),
                     mu=spec.mu, capacity=capacity, period=b*interval, budget_s=seconds)
     common.save(out / "manifest.json", manifest)
     cmd = command(common.build(out, class_group=False), trace, spec, raw, args)
@@ -266,13 +287,18 @@ def launch(args, parser):
         manifest.update(status=status, batches=n, appends_in_completed_batches=b*n)
     else:
         elapsed, rows = common.execute(cmd, raw, "comparison")
-    measured = compare(rows, saved, spec, args.threads, "full")
+    def summary(data, scope):
+        if policies:
+            return summarize(data, spec, args.threads, scope, POLICIES, policies=True)
+        return compare(data, saved, spec, args.threads, scope)
+
+    measured = summary(rows, "full")
     if args.full:
         common.write_summary(raw, rows, "verified-epochs.csv")
     else:
         with (raw / "matched.csv").open() as f:
-            matched = compare(list(csv.DictReader(f)), saved, spec, args.threads, "matched")
-        if args.smoke:
+            matched = summary(list(csv.DictReader(f)), "matched")
+        if args.smoke and not policies:
             if verified_epochs(raw / "verified.csv", False, interval) != rows:
                 raise ValueError("fixture counters disagree")
         else:
@@ -284,5 +310,8 @@ def launch(args, parser):
     manifest.update(completed=["rebuild"], elapsed_s=elapsed)
     common.save(out / "manifest.json", manifest)
     report.publish(out, args.network)
+    if policies:
+        for label, net in (("lan", latency.Network(1, 10)), ("wan", latency.Network(80, 0.1))):
+            (out / f"{label}.md").write_text(report.render([out], net))
     print((out / "report.md").read_text())
     print("Report", out / "report.md")

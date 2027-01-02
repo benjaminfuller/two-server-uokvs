@@ -1,5 +1,47 @@
 # Two-server UOKVS experiments
 
+## Roost and both single-server posting policies
+
+For a fresh comparison on the cached 1% English Wikipedia history, run
+
+    ./run.py rebuild --compare-policies --threads 96
+
+For the bundled 64-page functional check, add `--smoke` and use four workers.
+The comparison uses delegated posting keys. All three measurements use
+the same in-memory snapshot, shuffled updates, selected current versions
+and Rayon worker pool. Execution order rotates by epoch. Every policy
+reads one live chunk by PIR after each batch. DocMap is checked once on
+the common workload. No archived timings or class-group build are needed.
+
+| CSV name | Placement | Padding and retirement |
+|---|---|---|
+| one-server | FrodoPIR, four candidates | Free snapshot fillers, use dummy slots and retire replaced versions immediately |
+| one-keep | FrodoPIR, four candidates | Retain snapshot fillers, insert fresh fillers and keep superseded versions until rebuilding |
+| optimized | Roost, eight candidates | Retain all physical entries until rebuilding |
+
+Both single-server policies use the same 16-row stash and hint updates.
+The comparison uses the library's padded snapshot encoding for both.
+It differs from older saved reuse timings which lacked padded setup
+and a recorded worker count. The single-server hint is charged once.
+Each layout starts from 83,886 padded slots in 262,144 buckets. Keep
+and Roost add 31 physical entries per batch regardless of replacements.
+The owner frees the padding after setup in reuse. The reported cost
+includes all 11 subsequent rebuilds across 11,437 batches. The 10,514
+batch prefix is also reported for comparison to the historical walk.
+
+Read `report.md`, `lan.md` and `wan.md` in the printed directory.
+Local timings are measured. LAN (1 ms, 10 Gbit/s) and WAN (80 ms,
+100 Mbit/s) are projections of those same measurements. The raw
+per-epoch files are in `rebuild/`. No result is accepted after an
+overflow, failed lookup or mismatched workload.
+
+The trace has a single owner. The Rust test
+`delegated_read_survives_another_owners_eviction_and_rebuild` separately
+checks two independent owners sharing one placement table. The test
+requires an actual cross-owner eviction and verifies the old grant
+still reads the current record before and after a rebuild. Neither
+experiment measures a distributed deployment or the full encrypted log.
+
 ## Full English Wikipedia, optimized placement only
 
 Use the cached December 2026 history on the benchmark server.

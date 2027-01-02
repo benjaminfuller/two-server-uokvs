@@ -422,6 +422,67 @@ mod tests {
     }
 
     #[test]
+    fn delegated_read_survives_another_owners_eviction_and_rebuild() {
+        use mkse::uokvs::{OwnerKeys, derive};
+        let mut rng = StdRng::seed_from_u64(127);
+        // Same label and chunk names, independent namespaces. The reader only
+        // keeps Alice's label grant while Carol writes to the shared store.
+        let alice = OwnerKeys::random(&mut rng).cap(b"Connecticut");
+        let carol = OwnerKeys::random(&mut rng).cap(b"Connecticut");
+        let chunk = |grant, i: u64, byte: u8| {
+            let key = Key::sub(b"Connecticut", i);
+            let (lk, dk) = derive(grant, key.idx);
+            Value {
+                key,
+                lk,
+                dk,
+                data: vec![byte; 12],
+                pos: vec![],
+                tag: i,
+            }
+        };
+        let mut table = store(0);
+        let mut m = Metrics::default();
+        let first: Vec<_> = (0..K as u64).map(|i| chunk(&alice, i, 1)).collect();
+        let second: Vec<_> = (0..K as u64).map(|i| chunk(&carol, i, 2)).collect();
+        let batch = |items: &[Value], table: &mut Store, rng: &mut StdRng, m: &mut Metrics| {
+            table
+                .insert(&items.iter().map(Some).collect::<Vec<_>>(), rng, m)
+                .unwrap();
+        };
+        batch(&first, &mut table, &mut rng, &mut m);
+        let before = table.db.data.clone();
+        batch(&second, &mut table, &mut rng, &mut m);
+        assert_eq!(m.rounds, 8);
+        let mut both = first.clone();
+        both.extend(second.iter().cloned());
+        table.verify_snapshot(&both, 2 * K);
+        // Find a real eviction, then issue a fresh DPF lookup under the original grant.
+        let moved = first
+            .iter()
+            .find(|v| {
+                let keys = Keys::new(v, 0, table.db.l);
+                positions(v, 0, table.db.rows).into_iter().any(|i| {
+                    let start = i as usize * table.db.l;
+                    let row = &before[start..start + table.db.l];
+                    keys.open(row).is_some() && table.db.row(i as usize) != row
+                })
+            })
+            .expect("fixture must displace an Alice record");
+        let idx = moved.key.idx.unwrap();
+        let read = [chunk(&alice, idx, 1), chunk(&carol, idx, 2)];
+        let sealed = Keys::new(&read[0], 0, table.db.l).seal(&read[0].data, [7; NONCE]);
+        assert_eq!(Keys::new(&read[1], 0, table.db.l).open(&sealed), None);
+        table.search(&read, &mut rng, &mut m);
+        let mut next = store(1);
+        batch(&second, &mut next, &mut rng, &mut m);
+        batch(&first, &mut next, &mut rng, &mut m);
+        next.verify_snapshot(&both, 2 * K);
+        next.search(&read, &mut rng, &mut m);
+        assert_eq!((m.checked, m.read_rounds), (4, 2));
+    }
+
+    #[test]
     fn retired_rows_move_until_snapshot_and_epoch_keys_change() {
         let mut rng = StdRng::seed_from_u64(3);
         let mut m = Metrics::default();

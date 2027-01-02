@@ -99,6 +99,40 @@ class Rebuild(unittest.TestCase):
         with self.assertRaises(ValueError):
             rebuild.compare(rows, self.saved, self.spec, 96, "matched")
 
+    def test_policy_replay(self):
+        # Use the real baseline traffic and workload, with placeholder
+        # execution metadata for the two newly timed one-server policies.
+        rows = optimized_rows(self.saved, "full")
+        for old in self.saved["full"]:
+            n = int(old["batches"])
+            reuse = dict(old, record_threads=96, read_mode="frodo", probes=21*31*n)
+            rows.append(reuse)
+            rows.append(dict(reuse, variant="one-keep", physical_initial=83886,
+                             physical_final=83886+31*n, setup_peak=1, buffer_peak=2))
+
+        def run():
+            return rebuild.summarize(rows, self.spec, 96, "full", rebuild.POLICIES, policies=True)
+        reuse, keep, opt = run()
+        self.assertEqual(keep["rebuild_wire_bytes"], reuse["rebuild_wire_bytes"])
+        self.assertEqual(keep["buffer_peak"], 2)
+        self.assertTrue(all(r["source"] == "new" for r in (reuse, keep, opt)))
+        for k in ("physical_final", "setup_peak", "record_threads", "hint_delta_bytes", "checked"):
+            before = rows[-1][k]
+            rows[-1][k] = 17 if k == "setup_peak" else 0
+            with self.subTest(key=k), self.assertRaises(ValueError):
+                run()
+            rows[-1][k] = before
+
+    def test_compare_policies_does_not_reuse_timings(self):
+        with patch.object(rebuild, "baselines") as saved, redirect_stdout(io.StringIO()), \
+                patch.object(datasets, "check_trace", side_effect=ValueError("no trace")), \
+                patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.main(["rebuild", "--compare-policies"])
+            saved.assert_not_called()
+            with self.assertRaises(SystemExit):
+                cli.main(["rebuild", "--compare-policies", "--full"])
+
     def test_reject_wrong_history(self):
         with patch.object(rebuild, "BASELINES") as path:
             path.read_text.return_value = json.dumps(dict(self.saved, sample_sha256="unrelated"))

@@ -61,7 +61,7 @@ def traffic(group):
     else:
         # Model a fresh materialized table for each replica and a fresh
         # one-server client hint. Historical runs timed local setup only.
-        copies = 1 if first["variant"] == "one-server" else 2
+        copies = 1 if first["variant"] in ("one-server", "one-keep") else 2
         setup = sum(copies * (int(r["mu"]) + int(r["aux_rows"])) * int(r["row_bytes"])
                     + int(r["client_state_bytes"]) for r in group[1:])
     return dict(**online(group), rebuild_wire_bytes=setup)

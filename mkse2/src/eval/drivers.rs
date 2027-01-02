@@ -5,6 +5,7 @@ use crate::{
     waves::{self, PROBES, Q},
 };
 use mkse::pir_backend::Pir;
+use rand::seq::SliceRandom;
 
 type Result = std::result::Result<(), &'static str>;
 
@@ -15,19 +16,77 @@ pub(super) fn one_setup(
     setup: &[Value],
     m: &mut Metrics,
 ) -> std::result::Result<OneBase, &'static str> {
+    build_one(cfg, setup, m, OnePolicy::Original)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OnePolicy {
+    Original,
+    Reuse(usize),
+    Keep(usize),
+}
+
+// Same filler namespace and random lookup/decryption keys as MkseLog.
+// Disjoint counter ranges for setup and the subsequent batches.
+fn filler(i: usize, rng: &mut StdRng) -> (Key, ([u8; 32], [u8; 32]), Vec<u8>) {
+    (
+        Key::sub(b"\0filler", i as u64 + 1),
+        (rng.r#gen(), rng.r#gen()),
+        vec![],
+    )
+}
+
+fn build_one(
+    cfg: &Config,
+    setup: &[Value],
+    m: &mut Metrics,
+    policy: OnePolicy,
+) -> std::result::Result<OneBase, &'static str> {
     let (mut table, _) = cfg.layout();
     let mut rng = StdRng::seed_from_u64(cfg.seed ^ 314);
     let mut keys = HashMap::new();
     m.row = table.prm.bucket_bytes();
     m.aux = table.prm.sigma;
-    for v in setup {
-        if table
-            .insert(&v.key, v.lk, v.dk, v.data.clone(), &mut rng)
-            .overflow
-        {
+    if let OnePolicy::Keep(cap) | OnePolicy::Reuse(cap) = policy {
+        if setup.len() > cap {
+            return Err("snapshot-capacity");
+        }
+        let mut entries = Vec::with_capacity(cap);
+        for v in setup {
+            entries.push((v.key.clone(), (v.lk, v.dk), v.data.clone()));
+            if matches!(policy, OnePolicy::Reuse(_)) {
+                keys.insert(v.tag, v.key.clone());
+            }
+        }
+        let mut padding = vec![];
+        for i in setup.len()..cap {
+            let entry = filler(i, &mut rng);
+            padding.push(entry.0.clone());
+            entries.push(entry);
+        }
+        entries.shuffle(&mut rng);
+        table.encode(entries, &mut rng);
+        if table.halted || table.overflow != 0 {
             return Err("setup-stash-overflow");
         }
-        keys.insert(v.tag, v.key.clone());
+        assert_eq!(table.len(), cap);
+        if matches!(policy, OnePolicy::Reuse(_)) {
+            for key in padding {
+                assert!(table.remove(&key));
+            }
+            assert_eq!(table.len(), setup.len());
+        }
+        m.setup_peak = table.stash_peak;
+    } else {
+        for v in setup {
+            if table
+                .insert(&v.key, v.lk, v.dk, v.data.clone(), &mut rng)
+                .overflow
+            {
+                return Err("setup-stash-overflow");
+            }
+            keys.insert(v.tag, v.key.clone());
+        }
     }
     let (pir, _) = Pir::new(&cfg.pir, &table.encrypt_all(&mut rng), m.row);
     let stash = table.encrypt_stash(&mut rng);
@@ -79,24 +138,36 @@ pub(super) fn query_one(
 
 pub(super) fn one(
     cfg: &Config,
+    policy: OnePolicy,
     setup: &[Value],
     batches: &[Batch],
     m: &mut Metrics,
     start: Instant,
     progress: &mut (impl FnMut(usize, &Metrics) + Send),
 ) -> Result {
-    let (mut table, mut pir, mut stash, mut rng, mut keys) = one_setup(cfg, setup, m)?;
+    let (mut table, mut pir, mut stash, mut rng, mut keys) = build_one(cfg, setup, m, policy)?;
     m.setup = start.elapsed().as_secs_f64();
+    let keep = matches!(policy, OnePolicy::Keep(_));
+    if !matches!(policy, OnePolicy::Original) {
+        for v in setup {
+            assert_eq!(table.lookup(&v.key, &v.lk), Some((v.data.clone(), false)));
+        }
+    }
     for (done, batch) in batches.iter().enumerate() {
         progress(done, m);
         let now = Instant::now();
-        for (op, value) in batch.ops.iter().zip(&batch.values) {
-            if let Some((_, h)) = &op.kill {
+        for (slot, (op, value)) in batch.ops.iter().zip(&batch.values).enumerate() {
+            if !keep && let Some((_, h)) = &op.kill {
                 assert!(table.remove(&keys.remove(h).unwrap()));
             }
             let out = if let Some(v) = value {
-                keys.insert(v.tag, v.key.clone());
+                if !keep {
+                    keys.insert(v.tag, v.key.clone());
+                }
                 table.insert(&v.key, v.lk, v.dk, v.data.clone(), &mut rng)
+            } else if let OnePolicy::Keep(cap) = policy {
+                let (key, (lk, dk), data) = filler(cap + done * K + slot, &mut rng);
+                table.insert(&key, lk, dk, data, &mut rng)
             } else {
                 table.dummy(&mut rng)
             };
@@ -114,6 +185,12 @@ pub(super) fn one(
             m.hint += pir.update_rows(&updates).client_bytes_packed;
         }
         m.write += now.elapsed().as_secs_f64();
+        if let OnePolicy::Keep(cap) = policy {
+            assert_eq!(table.len(), cap + (done + 1) * K);
+        } else if matches!(policy, OnePolicy::Reuse(_)) {
+            assert_eq!(table.len(), batch.live);
+        }
+        m.buffer_peak = table.stash_peak;
         if batch.queries.is_empty() {
             continue;
         }
@@ -422,4 +499,46 @@ pub(super) fn waves(
         progress(done + 1, m);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn keep_counts_retired_entries_and_unused_slots() {
+        let mut cfg = Config {
+            mu: 512,
+            bytes: 93,
+            seed: 56,
+            full: false,
+            pir: "frodo".into(),
+            t: 8,
+            one_s: 4,
+            schedule: wave::Schedule::default(),
+        };
+        let (base, mut raw) = synthetic(&cfg, 0.125, 1);
+        // One replacement, 30 padding slots, and 29 fillers at setup.
+        raw[0][1..].fill(None);
+        let (setup, batches) = inputs(&mut cfg, &Args(HashMap::new()), base, raw);
+        assert_eq!(setup.len(), 64);
+        assert_eq!(batches[0].live, 64);
+        for policy in [OnePolicy::Keep(93), OnePolicy::Reuse(93)] {
+            let mut m = Metrics::default();
+            // The driver checks the retained table length after every batch.
+            one(
+                &cfg,
+                policy,
+                &setup,
+                &batches,
+                &mut m,
+                Instant::now(),
+                &mut |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(m.checked, 1);
+            assert_eq!(m.probes, 21 * K);
+            assert_eq!(m.owner, (21 + 16) * K * 128);
+        }
+    }
 }
